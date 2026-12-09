@@ -1,11 +1,13 @@
 package api
 
 import (
-	"github.com/alexliesenfeld/health"
-	"github.com/labstack/echo/v4"
-	"go.uber.org/zap"
+	"context"
+	"log/slog"
+	"time"
 
-	"github.com/gotenberg/gotenberg/v8/pkg/gotenberg"
+	"github.com/alexliesenfeld/health"
+
+	"github.com/gotenberg/gotenberg/v9/pkg/gotenberg"
 )
 
 // ContextMock is a helper for tests.
@@ -54,6 +56,17 @@ func (ctx *ContextMock) SetFiles(files map[string]string) {
 	ctx.files = files
 }
 
+// SetFileFields sets the multipart fields the files arrived under.
+//
+//	ctx := &api.ContextMock{Context: &api.Context{}}
+//	ctx.SetFileFields("files", "watermark")
+func (ctx *ContextMock) SetFileFields(fields ...string) {
+	ctx.fileFields = make(map[string]bool, len(fields))
+	for _, field := range fields {
+		ctx.fileFields[field] = true
+	}
+}
+
 // SetCancelled sets if the context is canceled or not.
 //
 //	ctx := &api.ContextMock{Context: &api.Context{}}
@@ -70,20 +83,28 @@ func (ctx *ContextMock) OutputPaths() []string {
 	return ctx.outputPaths
 }
 
+// Answer returns the answer [Context.SetAnswer] set.
+//
+//	ctx := &api.ContextMock{Context: &api.Context{}}
+//	answer := ctx.Answer()
+func (ctx *ContextMock) Answer() any {
+	return ctx.answer
+}
+
+// SetTimeout sets the time limit of the request.
+//
+//	ctx := &api.ContextMock{Context: &api.Context{}}
+//	ctx.SetTimeout(30 * time.Second)
+func (ctx *ContextMock) SetTimeout(timeout time.Duration) {
+	ctx.timeout = timeout
+}
+
 // SetLogger sets the logger.
 //
 //	ctx := &api.ContextMock{Context: &api.Context{}}
-//	ctx.SetLogger(zap.NewNop())
-func (ctx *ContextMock) SetLogger(logger *zap.Logger) {
+//	ctx.SetLogger(slog.Default())
+func (ctx *ContextMock) SetLogger(logger *slog.Logger) {
 	ctx.logger = logger
-}
-
-// SetEchoContext sets the [echo.Context].
-//
-//	ctx := &api.ContextMock{Context: &api.Context{}}
-//	ctx.setEchoContext(c)
-func (ctx *ContextMock) SetEchoContext(c echo.Context) {
-	ctx.echoCtx = c
 }
 
 // SetMkdirAll sets the [gotenberg.MkdirAll].
@@ -107,6 +128,7 @@ type RouterMock struct {
 	RoutesMock func() ([]Route, error)
 }
 
+// Routes calls RoutesMock.
 func (router *RouterMock) Routes() ([]Route, error) {
 	return router.RoutesMock()
 }
@@ -116,6 +138,7 @@ type MiddlewareProviderMock struct {
 	MiddlewaresMock func() ([]Middleware, error)
 }
 
+// Middlewares calls MiddlewaresMock.
 func (provider *MiddlewareProviderMock) Middlewares() ([]Middleware, error) {
 	return provider.MiddlewaresMock()
 }
@@ -123,15 +146,17 @@ func (provider *MiddlewareProviderMock) Middlewares() ([]Middleware, error) {
 // HealthCheckerMock is a mock for the [HealthChecker] interface.
 type HealthCheckerMock struct {
 	ChecksMock func() ([]health.CheckerOption, error)
-	ReadyMock  func() error
+	ReadyMock  func(ctx context.Context) error
 }
 
+// Checks calls ChecksMock.
 func (mod *HealthCheckerMock) Checks() ([]health.CheckerOption, error) {
 	return mod.ChecksMock()
 }
 
-func (mod *HealthCheckerMock) Ready() error {
-	return mod.ReadyMock()
+// Ready calls ReadyMock.
+func (mod *HealthCheckerMock) Ready(ctx context.Context) error {
+	return mod.ReadyMock(ctx)
 }
 
 // Interface guards.

@@ -1,0 +1,26 @@
+meta {
+  name: Merge
+  type: http
+  seq: 1
+}
+
+post {
+  url: {{baseUrl}}/forms/pdf/merge
+  body: multipartForm
+  auth: none
+}
+
+body:multipart-form {
+  files: @file(../test/integration/testdata/page_1.pdf)
+  files: @file(../test/integration/testdata/page_2.pdf)
+  ~archives: @file(../test/integration/testdata/pages_1_2.zip)
+  ~fileBookmarks: {"label":["title","filename"],"labels":{"page_2.pdf":"Annex"}}
+}
+
+headers {
+  ~Gotenberg-Output-Filename: merged
+  ~Gotenberg-Webhook-Url: http://localhost:8080/webhook
+  ~Gotenberg-Webhook-Events-Url: http://localhost:8080/webhook/events
+  ~Gotenberg-Webhook-Method: POST
+  ~Gotenberg-Webhook-Extra-Http-Headers: {"X-Custom":"value"}
+}

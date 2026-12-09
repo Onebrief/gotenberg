@@ -5,9 +5,10 @@ import (
 
 	flag "github.com/spf13/pflag"
 
-	"github.com/gotenberg/gotenberg/v8/pkg/gotenberg"
-	"github.com/gotenberg/gotenberg/v8/pkg/modules/api"
-	libeofficeapi "github.com/gotenberg/gotenberg/v8/pkg/modules/libreoffice/api"
+	"github.com/gotenberg/gotenberg/v9/pkg/gotenberg"
+	"github.com/gotenberg/gotenberg/v9/pkg/modules/api"
+	libreofficeapi "github.com/gotenberg/gotenberg/v9/pkg/modules/libreoffice/api"
+	"github.com/gotenberg/gotenberg/v9/pkg/modules/pdf"
 )
 
 func init() {
@@ -17,8 +18,8 @@ func init() {
 // LibreOffice is a module that provides a route for converting documents to
 // PDF with LibreOffice.
 type LibreOffice struct {
-	api           libeofficeapi.Uno
-	engine        gotenberg.PdfEngine
+	api           libreofficeapi.Converter
+	processor     *pdf.Processor
 	disableRoutes bool
 }
 
@@ -41,29 +42,24 @@ func (mod *LibreOffice) Provision(ctx *gotenberg.Context) error {
 	flags := ctx.ParsedFlags()
 	mod.disableRoutes = flags.MustBool("libreoffice-disable-routes")
 
-	provider, err := ctx.Module(new(libeofficeapi.Provider))
+	provider, err := ctx.Module(new(libreofficeapi.Provider))
 	if err != nil {
-		return fmt.Errorf("get LibreOffice Uno provider: %w", err)
+		return fmt.Errorf("get LibreOffice converter provider: %w", err)
 	}
 
-	libreOfficeApi, err := provider.(libeofficeapi.Provider).LibreOffice()
+	libreOfficeApi, err := provider.(libreofficeapi.Provider).LibreOffice()
 	if err != nil {
-		return fmt.Errorf("get LibreOffice Uno: %w", err)
+		return fmt.Errorf("get LibreOffice converter: %w", err)
 	}
 
 	mod.api = libreOfficeApi
 
-	provider, err = ctx.Module(new(gotenberg.PdfEngineProvider))
+	provider, err = ctx.Module(new(pdf.Provider))
 	if err != nil {
-		return fmt.Errorf("get PDF engine provider: %w", err)
+		return fmt.Errorf("get PDF provider: %w", err)
 	}
 
-	engine, err := provider.(gotenberg.PdfEngineProvider).PdfEngine()
-	if err != nil {
-		return fmt.Errorf("get PDF engine: %w", err)
-	}
-
-	mod.engine = engine
+	mod.processor = provider.(pdf.Provider).Processor()
 
 	return nil
 }
@@ -75,7 +71,7 @@ func (mod *LibreOffice) Routes() ([]api.Route, error) {
 	}
 
 	return []api.Route{
-		convertRoute(mod.api, mod.engine),
+		convertRoute(mod.api, mod.processor),
 	}, nil
 }
 

@@ -1,7 +1,10 @@
 package api
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"os"
@@ -10,16 +13,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
-	"go.uber.org/multierr"
-
-	"github.com/gotenberg/gotenberg/v8/pkg/gotenberg"
-)
-
-// EmbedsFormField represents the form field name for embedding files.
-const (
-	EmbedsFormField string = "embeds"
+	"github.com/gotenberg/gotenberg/v9/pkg/gotenberg"
 )
 
 // FormData is a helper for validating and hydrating values from a
@@ -27,10 +24,123 @@ const (
 //
 //	form := ctx.FormData()
 type FormData struct {
-	values       map[string][]string
-	files        map[string]string
-	filesByField map[string][]string
-	errors       error
+	values         map[string][]string
+	files          map[string]string
+	diskToOriginal map[string]string
+	fileOrder      map[string]int
+	fileBase       map[string]string
+	fields         *formFields
+	fileFields     map[string]bool
+	errors         error
+}
+
+// DownloadFromFormField is the form field listing the files to download. The
+// API reads it before the route runs.
+const DownloadFromFormField = "downloadFrom"
+
+// formFields records the value form fields a request's routes read. A read
+// route may bind fields from concurrent goroutines.
+type formFields struct {
+	mu   sync.Mutex
+	read map[string]bool
+}
+
+func newFormFields() *formFields {
+	return &formFields{read: make(map[string]bool)}
+}
+
+// markRead records that a route read key. A nil set records nothing.
+func (f *formFields) markRead(key string) {
+	if f == nil {
+		return
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.read[key] = true
+}
+
+// wasRead reports whether a route read key.
+func (f *formFields) wasRead(key string) bool {
+	if f == nil {
+		return false
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.read[key]
+}
+
+// RejectUnknown populates an error for every value form field no binding of
+// the request read so far, so that a misspelled or removed field answers 400
+// rather than being ignored. Call it last, once the route has bound every
+// field it takes, then call [FormData.Validate]. downloadFrom, which the API
+// reads before the route runs, is never unknown.
+//
+// hint returns how to fix a field, such as the field or the stage that
+// replaced one of an earlier major version, or "" for none. value is the
+// field's first value, which the fix may name, and "" for a file field. file
+// tells a file field, the multipart field files arrived under, from a value
+// field. Routes
+// read files by filename, whatever field they arrive under, so a file field
+// is rejected only when hint returns a fix for it. A nil hint gives none, and
+// rejects no file field.
+//
+//	err := form.
+//	  MandatoryString("url", &url).
+//	  RejectUnknown(nil).
+//	  Validate()
+func (form *FormData) RejectUnknown(hint func(field, value string, file bool) string) *FormData {
+	fix := func(field, value string, file bool) string {
+		if hint == nil {
+			return ""
+		}
+
+		return hint(field, value, file)
+	}
+
+	for _, key := range slices.Sorted(maps.Keys(form.values)) {
+		if key == DownloadFromFormField || form.fields.wasRead(key) {
+			continue
+		}
+
+		var value string
+		if values := form.values[key]; len(values) > 0 {
+			value = values[0]
+		}
+
+		message := fmt.Sprintf("form field '%s' is unknown to this route", key)
+		if h := fix(key, value, false); h != "" {
+			message += "; " + h
+		}
+
+		form.append(errors.New(message))
+	}
+
+	for _, field := range slices.Sorted(maps.Keys(form.fileFields)) {
+		h := fix(field, "", true)
+		if h == "" {
+			continue
+		}
+
+		form.append(fmt.Errorf("form file field '%s' is unknown to this route; %s", field, h))
+	}
+
+	return form
+}
+
+// Sent returns the first value of the value form field key as the client sent
+// it, or "" when absent, without binding it: [FormData.RejectUnknown] still
+// rejects a field only Sent read. A hint reads the other fields its fix
+// depends on with it.
+func (form *FormData) Sent(key string) string {
+	values := form.values[key]
+	if len(values) == 0 {
+		return ""
+	}
+
+	return values[0]
 }
 
 // Validate returns nil or an error related to the [FormData] values, with a
@@ -40,8 +150,11 @@ type FormData struct {
 //	var foo string
 //
 //	err := ctx.FormData().
-//	   MandatoryString("foo", &foo, "bar").
+//	   MandatoryString("foo", &foo).
 //	   Validate()
+//
+// The message names each invalid value, which the caller sent. The error it
+// wraps leaves the values out (see [invalidFieldError]).
 func (form *FormData) Validate() error {
 	if form.errors == nil {
 		return nil
@@ -49,253 +162,467 @@ func (form *FormData) Validate() error {
 
 	return WrapError(
 		form.errors,
-		NewSentinelHttpError(http.StatusBadRequest, fmt.Sprintf("Invalid form data: %s", form.errors)),
+		NewSentinelHttpError(http.StatusBadRequest, fmt.Sprintf("Invalid form data: %s", clientMessage(form.errors))),
 	)
 }
 
-// String binds a form field to a string variable.
+// invalidFieldError is a form field whose value does not bind: its key, the
+// value sent, and why it does not bind.
 //
-//	var foo string
-//
-//	ctx.FormData().String("foo", &foo, "bar")
-func (form *FormData) String(key string, target *string, defaultValue string) *FormData {
-	return form.mustValue(key, target, defaultValue)
+// Its error leaves the value out, since the access log writes the error of a
+// request at the error level, whatever --log-level (LOG_LEVEL) is, and a value
+// may carry a credential: a cookie, an Authorization header, a password in a
+// list of stages. The 400 the caller receives names the value (see
+// [invalidFieldError.clientMessage]). See GHSA-g85v-3gpx-4gw5.
+type invalidFieldError struct {
+	key   string
+	value string
+	err   error
 }
 
-// MandatoryString binds a form field to a string variable. It populates
-// an error if the value is empty or the "key" does not exist.
+func (e *invalidFieldError) Error() string {
+	return fmt.Sprintf("form field '%s' is invalid (%s)", e.key, e.err)
+}
+
+func (e *invalidFieldError) Unwrap() error {
+	return e.err
+}
+
+// clientMessage returns the error with the value, for the caller who sent it.
+func (e *invalidFieldError) clientMessage() string {
+	return fmt.Sprintf("form field '%s' is invalid (got '%s', %s)", e.key, e.value, e.err)
+}
+
+// clientMessage returns the message of err for the caller: as its error, but
+// with the value of each invalid form field it joins.
+func clientMessage(err error) string {
+	var field *invalidFieldError
+	if errors.As(err, &field) && err == error(field) {
+		return field.clientMessage()
+	}
+
+	joined, ok := err.(interface{ Unwrap() []error })
+	if !ok {
+		return err.Error()
+	}
+
+	messages := make([]string, 0, len(joined.Unwrap()))
+	for _, e := range joined.Unwrap() {
+		messages = append(messages, clientMessage(e))
+	}
+
+	return strings.Join(messages, "\n")
+}
+
+// String binds a form field to a string variable. An absent or empty field
+// keeps the variable's current value.
+//
+//	foo := "bar"
+//
+//	ctx.FormData().String("foo", &foo)
+func (form *FormData) String(key string, target *string) *FormData {
+	return bind(form, key, target, false, parseString)
+}
+
+// MandatoryString binds a form field to a string variable. It populates an
+// error if the value is empty or the "key" does not exist.
 //
 //	var foo string
 //
 //	ctx.FormData().MandatoryString("foo", &foo)
 func (form *FormData) MandatoryString(key string, target *string) *FormData {
-	return form.mustMandatoryField(key, target)
+	return bind(form, key, target, true, parseString)
 }
 
-// Bool binds a form field to a bool variable. It populates an error if
-// the value is not bool.
+// Bool binds a form field to a bool variable. It populates an error if the
+// value is not bool. An absent or empty field keeps the variable's current
+// value.
 //
-//	var foo bool
+//	foo := true
 //
-//	ctx.FormData().Bool("foo", &foo, true)
-func (form *FormData) Bool(key string, target *bool, defaultValue bool) *FormData {
-	return form.mustValue(key, target, defaultValue)
+//	ctx.FormData().Bool("foo", &foo)
+func (form *FormData) Bool(key string, target *bool) *FormData {
+	return bind(form, key, target, false, parseBool)
 }
 
-// MandatoryBool binds a form field to a bool variable. It populates an
-// error if the value is not bool, is empty, or the "key" does not exist.
+// MandatoryBool binds a form field to a bool variable. It populates an error
+// if the value is not bool, is empty, or the "key" does not exist.
 //
 //	var foo bool
 //
 //	ctx.FormData().MandatoryBool("foo", &foo)
 func (form *FormData) MandatoryBool(key string, target *bool) *FormData {
-	return form.mustMandatoryField(key, target)
+	return bind(form, key, target, true, parseBool)
 }
 
 // Int binds a form field to an int variable. It populates an error if the
-// value is not int.
+// value is not int, or if one of the checks rejects it. An absent or empty
+// field keeps the variable's current value.
+//
+//	foo := 2
+//
+//	ctx.FormData().Int("foo", &foo, api.Min(1))
+func (form *FormData) Int(key string, target *int, checks ...func(int) error) *FormData {
+	return bind(form, key, target, false, parseCheckedInt(checks))
+}
+
+// MandatoryInt binds a form field to an int variable. It populates an error
+// if the value is not int, if one of the checks rejects it, if it is empty,
+// or if the "key" does not exist.
 //
 //	var foo int
 //
-//	ctx.FormData().Int("foo", &foo, 2)
-func (form *FormData) Int(key string, target *int, defaultValue int) *FormData {
-	return form.mustValue(key, target, defaultValue)
+//	ctx.FormData().MandatoryInt("foo", &foo, api.OneOf(1, 2))
+func (form *FormData) MandatoryInt(key string, target *int, checks ...func(int) error) *FormData {
+	return bind(form, key, target, true, parseCheckedInt(checks))
 }
 
-// MandatoryInt binds a form field to an int variable. It populates an
-// error if the value is not int, or is empty, or the "key" does not exist.
-//
-//	var foo int
-//
-//	ctx.FormData().MandatoryInt("foo", &foo)
-func (form *FormData) MandatoryInt(key string, target *int) *FormData {
-	return form.mustMandatoryField(key, target)
+// parseCheckedInt parses an int that every check accepts.
+func parseCheckedInt(checks []func(int) error) func(string) (int, error) {
+	return func(value string) (int, error) {
+		val, err := strconv.Atoi(value)
+		if err != nil {
+			return 0, errors.New("want an integer")
+		}
+
+		for _, check := range checks {
+			err = check(val)
+			if err != nil {
+				return 0, err
+			}
+		}
+
+		return val, nil
+	}
 }
 
-// Float64 binds a form field to a float64 variable. It populates an error
-// if the value is not float64.
-//
-//	var foo float64
-//
-//	ctx.FormData().Float64("foo", &foo, 2.0)
-func (form *FormData) Float64(key string, target *float64, defaultValue float64) *FormData {
-	return form.mustValue(key, target, defaultValue)
+// OneOf returns an [FormData.Int] check that accepts only the given values.
+func OneOf(values ...int) func(int) error {
+	return func(val int) error {
+		if slices.Contains(values, val) {
+			return nil
+		}
+
+		names := make([]string, len(values))
+		for i, v := range values {
+			names[i] = strconv.Itoa(v)
+		}
+
+		return fmt.Errorf("want %s", OrList(names))
+	}
 }
 
-// MandatoryFloat64 binds a form field to a float64 variable. It populates
-// an error if the value is not float64, is empty, or the "key" does not exist.
+// Min returns an [FormData.Int] check that rejects values below minimum.
+func Min(minimum int) func(int) error {
+	return func(val int) error {
+		if val < minimum {
+			return fmt.Errorf("want %d or more", minimum)
+		}
+
+		return nil
+	}
+}
+
+// Max returns an [FormData.Int] check that rejects values above maximum.
+func Max(maximum int) func(int) error {
+	return func(val int) error {
+		if val > maximum {
+			return fmt.Errorf("want %d or less", maximum)
+		}
+
+		return nil
+	}
+}
+
+// OrList joins values for an error message: "a", "a or b", "a, b or c".
+func OrList(values []string) string {
+	if len(values) <= 1 {
+		return strings.Join(values, "")
+	}
+
+	return strings.Join(values[:len(values)-1], ", ") + " or " + values[len(values)-1]
+}
+
+// Float64 binds a form field to a float64 variable. It populates an error if
+// the value is not a finite float64. An absent or empty field keeps the
+// variable's current value.
+//
+//	foo := 2.0
+//
+//	ctx.FormData().Float64("foo", &foo)
+func (form *FormData) Float64(key string, target *float64) *FormData {
+	return bind(form, key, target, false, parseFiniteFloat)
+}
+
+// MandatoryFloat64 binds a form field to a float64 variable. It populates an
+// error if the value is not a finite float64, is empty, or the "key" does not
+// exist.
 //
 //	var foo float64
 //
 //	ctx.FormData().MandatoryFloat64("foo", &foo)
 func (form *FormData) MandatoryFloat64(key string, target *float64) *FormData {
-	return form.mustMandatoryField(key, target)
+	return bind(form, key, target, true, parseFiniteFloat)
 }
 
-// Duration binds a form field to a time.Duration variable. It populates
-// an error if the form field is not time.Duration.
+// Duration binds a form field to a time.Duration variable. It populates an
+// error if the value is not time.Duration. An absent or empty field keeps the
+// variable's current value.
 //
-//	var foo time.Duration
+//	foo := 2 * time.Second
 //
-//	ctx.FormData().Duration("foo", &foo, time.Duration(2) * time.Second)
-func (form *FormData) Duration(key string, target *time.Duration, defaultValue time.Duration) *FormData {
-	return form.mustValue(key, target, defaultValue)
+//	ctx.FormData().Duration("foo", &foo)
+func (form *FormData) Duration(key string, target *time.Duration) *FormData {
+	return bind(form, key, target, false, parseDuration)
 }
 
 // MandatoryDuration binds a form field to a time.Duration variable. It
-// populates an error if the value is not time.Duration, or is empty, or the
+// populates an error if the value is not time.Duration, is empty, or the
 // "key" does not exist.
 //
 //	var foo time.Duration
 //
 //	ctx.FormData().MandatoryDuration("foo", &foo)
 func (form *FormData) MandatoryDuration(key string, target *time.Duration) *FormData {
-	return form.mustMandatoryField(key, target)
+	return bind(form, key, target, true, parseDuration)
 }
 
-// Inches bind a form field to a float64 variable. It populates an error
-// if the value cannot be computed back to inches.
+// JSON binds a JSON form field to a variable. It populates an error if the
+// value does not unmarshal into it, which want describes the expected value
+// for. An absent or empty field keeps the variable's current value.
 //
-//	var foo float64
+//	foo := []int{404}
 //
-//	ctx.FormData().Inches("foo", &foo, 2.0)
-func (form *FormData) Inches(key string, target *float64, defaultValue float64) *FormData {
-	form.inches(key, target)
-	if *target == -math.MaxFloat64 {
-		*target = defaultValue
+//	api.JSON(ctx.FormData(), "foo", &foo, "a JSON array of status codes, such as [499,599]")
+func JSON[T any](form *FormData, key string, target *T, want string) *FormData {
+	return bind(form, key, target, false, func(value string) (T, error) {
+		var v T
+		err := json.Unmarshal([]byte(value), &v)
+		if err != nil {
+			return v, fmt.Errorf("want %s", want)
+		}
+		return v, nil
+	})
+}
+
+// PaperSizeNames lists the paper size names [FormData.PaperSize] and
+// [PaperSizeInches] accept, as error messages write them.
+const PaperSizeNames = "A0, A1, A2, A3, A4, A5, B4, B5, Letter, Legal or Tabloid"
+
+// paperSizes maps the paper size names to their width and height in
+// millimeters, portrait.
+var paperSizes = map[string][2]float64{
+	"a0":      {841, 1189},
+	"a1":      {594, 841},
+	"a2":      {420, 594},
+	"a3":      {297, 420},
+	"a4":      {210, 297},
+	"a5":      {148, 210},
+	"b4":      {250, 353},
+	"b5":      {176, 250},
+	"letter":  {215.9, 279.4},
+	"legal":   {215.9, 355.6},
+	"tabloid": {279.4, 431.8},
+}
+
+// PaperSize binds the width and height, in inches, of the paper size a form
+// field names: one of [PaperSizeNames], in any case. It leaves the targets
+// untouched when the field is empty, and populates an error for an unknown
+// name.
+//
+//	var width, height float64
+//
+//	ctx.FormData().PaperSize("paperSize", &width, &height)
+func (form *FormData) PaperSize(key string, width, height *float64) *FormData {
+	value := form.value(key)
+	if value == "" {
+		return form
 	}
+
+	w, h, ok := PaperSizeInches(value)
+	if !ok {
+		form.append(&invalidFieldError{key: key, value: value, err: errors.New("want " + PaperSizeNames)})
+		return form
+	}
+
+	*width = w
+	*height = h
+
 	return form
 }
 
-// MandatoryInches binds a form field to a float64 variable. It populates
-// an error if the value cannot be computed back to inches, is empty, or the
-// "key" does not exist.
+// PaperSizeInches returns the width and height, in inches, portrait, of the
+// paper size name: one of [PaperSizeNames], in any case. ok is false for any
+// other name.
+func PaperSizeInches(name string) (width, height float64, ok bool) {
+	size, ok := paperSizes[strings.ToLower(name)]
+	if !ok {
+		return 0, 0, false
+	}
+
+	return size[0] / 25.4, size[1] / 25.4, true
+}
+
+// Inches binds a form field to a float64 variable, in inches. The value is
+// a number, optionally suffixed by a unit: pt, px, in, mm, cm or pc. It
+// populates an error if the value cannot be converted to inches. An absent
+// or empty field keeps the variable's current value.
+//
+//	foo := 2.0
+//
+//	ctx.FormData().Inches("foo", &foo)
+func (form *FormData) Inches(key string, target *float64) *FormData {
+	return bind(form, key, target, false, parseInches)
+}
+
+// MandatoryInches binds a form field to a float64 variable, in inches. It
+// populates an error if the value cannot be converted to inches, is empty, or
+// the "key" does not exist.
 //
 //	var foo float64
 //
 //	ctx.FormData().MandatoryInches("foo", &foo)
 func (form *FormData) MandatoryInches(key string, target *float64) *FormData {
-	val, ok := form.values[key]
-	if !ok || val[0] == "" {
-		form.append(
-			fmt.Errorf("form field '%s' is required", key),
-		)
-		return form
-	}
-	return form.inches(key, target)
+	return bind(form, key, target, true, parseInches)
 }
 
-// inches tries to compute a string value to inches.
-func (form *FormData) inches(key string, target *float64) *FormData {
-	var value string
-	form.mustValue(key, &value, "")
+// inchesPerUnit converts a length unit to inches.
+var inchesPerUnit = map[string]float64{
+	"pt": 1.0 / 72.0,
+	"px": 1.0 / 96.0,
+	"in": 1.0,
+	"mm": 1.0 / 25.4,
+	"cm": 1.0 / 2.54,
+	"pc": 1.0 / 6.0,
+}
 
-	if value == "" {
-		*target = -math.MaxFloat64
-		return form
+// errWantLength happens when a length form field is not a number, optionally
+// suffixed by a unit.
+var errWantLength = errors.New("want a number, optionally followed by pt, px, in, mm, cm or pc")
+
+// parseInches converts a length, optionally suffixed by a unit, to inches.
+// A bare number is in inches. The units do not suffix one another, so the
+// map order does not matter.
+func parseInches(value string) (float64, error) {
+	number, ratio := value, 1.0
+	for unit, r := range inchesPerUnit {
+		n, ok := strings.CutSuffix(value, unit)
+		if ok {
+			number, ratio = n, r
+			break
+		}
 	}
 
-	for _, unit := range []string{"pt", "px", "in", "mm", "cm", "pc"} {
-		if !strings.HasSuffix(value, unit) {
-			continue
-		}
-
-		val, err := strconv.ParseFloat(strings.TrimSuffix(value, unit), 64)
-		if err != nil {
-			form.append(
-				fmt.Errorf("form field '%s' is invalid (got '%s', resulting to %w)", key, value, err),
-			)
-			return form
-		}
-
-		switch unit {
-		case "pt":
-			*target = val * (1.0 / 72.0)
-		case "px":
-			*target = val * (1.0 / 96.0)
-		case "in":
-			*target = val
-		case "mm":
-			*target = val * (1.0 / 25.4)
-		case "cm":
-			*target = val * (1.0 / 2.54)
-		case "pc":
-			*target = val * (1.0 / 6.0)
-		}
-
-		return form
-	}
-
-	val, err := strconv.ParseFloat(value, 64)
+	val, err := parseFiniteFloat(number)
 	if err != nil {
-		form.append(
-			fmt.Errorf("form field '%s' is invalid (got '%s', resulting to %w)", key, value, err),
-		)
-		return form
+		return 0, errWantLength
 	}
 
-	*target = val
-	return form
+	return val * ratio, nil
 }
 
-// Custom helps to define a custom binding function for a form field.
+// ParseInches converts a length to inches: a number, optionally followed by
+// a unit, pt, px, in, mm, cm or pc, a bare number being in inches. It is the
+// parser of [FormData.Inches].
+func ParseInches(value string) (float64, error) {
+	return parseInches(value)
+}
+
+// errWantNumber happens when a number form field is not a finite number. NaN
+// and infinities, which [strconv.ParseFloat] accepts, are not.
+var errWantNumber = errors.New("want a number")
+
+// parseFiniteFloat parses value as a finite float64.
+func parseFiniteFloat(value string) (float64, error) {
+	val, err := strconv.ParseFloat(value, 64)
+	if err != nil || math.IsNaN(val) || math.IsInf(val, 0) {
+		return 0, errWantNumber
+	}
+
+	return val, nil
+}
+
+// parseBool parses value as a bool.
+func parseBool(value string) (bool, error) {
+	val, err := strconv.ParseBool(value)
+	if err != nil {
+		return false, errors.New("want true or false")
+	}
+
+	return val, nil
+}
+
+// parseDuration parses value as a duration.
+func parseDuration(value string) (time.Duration, error) {
+	val, err := time.ParseDuration(value)
+	if err != nil {
+		return 0, errors.New("want a duration such as 500ms or 2s")
+	}
+
+	return val, nil
+}
+
+// parseString is the identity parser of string form fields.
+func parseString(value string) (string, error) {
+	return value, nil
+}
+
+// Custom helps to define a custom binding function for a form field. The
+// error assign returns follows the value in the message, as in "form field
+// 'foo' is invalid (got 'bar', want a JSON object)": it states what the field
+// wants, or why the value is wrong.
 //
 //	var foo map[string]string
 //
 //	ctx.FormData().Custom("foo", func(value string) error {
 //	  if value == "" {
-//	    foo = "bar"
+//	    foo = map[string]string{"bar": "baz"}
 //
 //	    return nil
 //	  }
 //
 //	  err := json.Unmarshal([]byte(value), &foo)
 //	  if err != nil {
-//	    return fmt.Errorf("unmarshal foo: %w", err)
+//	    return errors.New("want a JSON object")
 //	  }
 //
 //	  return nil
 //	})
 func (form *FormData) Custom(key string, assign func(value string) error) *FormData {
-	var value string
-	form.mustValue(key, &value, "")
+	value := form.value(key)
 
 	err := assign(value)
 	if err != nil {
-		form.append(
-			fmt.Errorf("form field '%s' is invalid (got '%s', resulting to %w)", key, value, err),
-		)
+		form.append(&invalidFieldError{key: key, value: value, err: err})
 	}
 
 	return form
 }
 
 // MandatoryCustom helps to define a custom binding function for a form field.
-// It populates an error if the value is empty or the "key" does not exist.
+// It populates an error if the value is empty or the "key" does not exist. The
+// error assign returns follows the value in the message, as with [FormData.Custom].
 //
 //	var foo map[string]string
 //
 //	ctx.FormData().MandatoryCustom("foo", func(value string) error {
 //	  err := json.Unmarshal([]byte(value), &foo)
 //	  if err != nil {
-//	    return fmt.Errorf("unmarshal foo: %w", err)
+//	    return errors.New("want a JSON object")
 //	  }
 //
 //	  return nil
 //	})
 func (form *FormData) MandatoryCustom(key string, assign func(value string) error) *FormData {
-	var value string
-	form.mustMandatoryField(key, &value)
-
+	value := form.value(key)
 	if value == "" {
+		form.append(fmt.Errorf("form field '%s' is required", key))
 		return form
 	}
 
 	err := assign(value)
 	if err != nil {
-		form.append(
-			fmt.Errorf("form field '%s' is invalid (got '%s', resulting to %w)", key, value, err),
-		)
+		form.append(&invalidFieldError{key: key, value: value, err: err})
 	}
 
 	return form
@@ -307,7 +634,8 @@ func (form *FormData) MandatoryCustom(key string, assign func(value string) erro
 //
 //	ctx.FormData().Path("foo.txt", &path)
 func (form *FormData) Path(filename string, target *string) *FormData {
-	return form.path(filename, target)
+	form.path(filename, target)
+	return form
 }
 
 // MandatoryPath binds the absolute path of a form data file to a string
@@ -320,18 +648,17 @@ func (form *FormData) MandatoryPath(filename string, target *string) *FormData {
 	return form.mandatoryPath(filename, target)
 }
 
-// Content binds the content of a form data file to a string variable.
+// Content binds the content of a form data file to a string variable. An
+// absent file keeps the variable's current value.
 //
-//	var content string
+//	content := "bar"
 //
-//	ctx.FormData().Content("foo.txt", &content, "bar")
-func (form *FormData) Content(filename string, target *string, defaultValue string) *FormData {
+//	ctx.FormData().Content("foo.txt", &content)
+func (form *FormData) Content(filename string, target *string) *FormData {
 	var path string
 	form.path(filename, &path)
 
 	if path == "" {
-		*target = defaultValue
-
 		return form
 	}
 
@@ -365,26 +692,6 @@ func (form *FormData) Paths(extensions []string, target *[]string) *FormData {
 	return form.paths(extensions, target)
 }
 
-// Embeds binds the absolute paths of form data files that should be
-// embedded in the PDF. Only files uploaded with the "embeds" field name
-// will be included.
-//
-//	var embeds []string
-//
-//	ctx.FormData().Embeds(&embeds)
-func (form *FormData) Embeds(target *[]string) *FormData {
-	if form.errors != nil {
-		return form
-	}
-
-	// Get files from the "embeds" field
-	if paths, ok := form.filesByField[EmbedsFormField]; ok {
-		*target = append(*target, paths...)
-	}
-
-	return form
-}
-
 // MandatoryPaths binds the absolute paths of form data files, according to a
 // list of file extensions, to a string slice variable. It populates an error
 // if there is no file for given file extensions.
@@ -406,134 +713,158 @@ func (form *FormData) MandatoryPaths(extensions []string, target *[]string) *For
 	return form
 }
 
+// Strings binds every value submitted for key, in submission order. A field
+// repeated in the multipart body (e.g. multiple "stampSource") contributes one
+// entry per occurrence, which lets a route read parallel field arrays.
+func (form *FormData) Strings(key string, target *[]string) *FormData {
+	form.fields.markRead(key)
+
+	if values, ok := form.values[key]; ok {
+		*target = slices.Clone(values)
+	}
+
+	return form
+}
+
 // paths bind the absolute paths of form data files, according to a list of
 // file extensions, to a string slice variable.
-// embeds are excluded.
 func (form *FormData) paths(extensions []string, target *[]string) *FormData {
-	embeds, ok := form.filesByField[EmbedsFormField]
+	// Collect (originalFilename, diskPath) pairs so that we can sort by
+	// original filename rather than by UUID-based disk name.
+	// See https://github.com/gotenberg/gotenberg/issues/1500.
+	type entry struct {
+		original string
+		disk     string
+	}
+	var entries []entry
 
 	for filename, path := range form.files {
-		if ok && slices.Contains(embeds, path) {
-			continue
-		}
-
 		for _, ext := range extensions {
 			// See https://github.com/gotenberg/gotenberg/issues/228.
 			if strings.ToLower(filepath.Ext(filename)) == ext {
-				*target = append(*target, path)
+				entries = append(entries, entry{original: filename, disk: path})
 			}
 		}
 	}
 
 	// See https://github.com/gotenberg/gotenberg/issues/139.
-	sort.Sort(gotenberg.AlphanumericSort(*target))
+	//
+	// Sort on the filename as received rather than on the map key. The key
+	// carries the suffix uniqueFilename adds when two uploads share a name,
+	// and that suffix would otherwise decide the order: "doc (2).pdf" sorts
+	// before "doc.pdf". Ordering on the received name keeps the pair adjacent,
+	// and the arrival index breaks the tie, so duplicates merge in the order
+	// the caller sent them. A file with a unique name is unaffected, since its
+	// received name and its key are the same string.
+	sort.SliceStable(entries, func(i, j int) bool {
+		nameI := form.receivedName(entries[i].disk, entries[i].original)
+		nameJ := form.receivedName(entries[j].disk, entries[j].original)
+		if nameI != nameJ {
+			return gotenberg.AlphanumericSort{nameI, nameJ}.Less(0, 1)
+		}
+
+		return form.fileOrder[entries[i].disk] < form.fileOrder[entries[j].disk]
+	})
+
+	for _, e := range entries {
+		*target = append(*target, e.disk)
+	}
 
 	return form
+}
+
+// receivedName returns the filename the file at disk arrived under, before
+// de-duplication, falling back to fallback.
+func (form *FormData) receivedName(disk, fallback string) string {
+	base, ok := form.fileBase[disk]
+	if ok {
+		return base
+	}
+
+	return fallback
 }
 
 // append adds an error to the list of errors.
 func (form *FormData) append(err error) {
-	form.errors = multierr.Append(form.errors, err)
+	form.errors = errors.Join(form.errors, err)
 }
 
-// mustValue binds the target interface with a form field. If the value is
-// empty or the "key" does not exist, it binds the default value. Currently,
-// only the string, bool, int, float64 and time.Duration types are bindable.
-func (form *FormData) mustValue(key string, target any, defaultValue any) *FormData {
-	val, ok := form.values[key]
+// value returns the first value of a form field, or "" if absent, and
+// records that the route reads it.
+func (form *FormData) value(key string) string {
+	form.fields.markRead(key)
 
-	if !ok || val[0] == "" {
-		switch t := (target).(type) {
-		case *string:
-			*t = defaultValue.(string)
-		case *bool:
-			*t = defaultValue.(bool)
-		case *int:
-			*t = defaultValue.(int)
-		case *float64:
-			*t = defaultValue.(float64)
-		case *time.Duration:
-			*t = defaultValue.(time.Duration)
-		default:
-			panic("target type not supported")
+	val, ok := form.values[key]
+	if !ok {
+		return ""
+	}
+
+	return val[0]
+}
+
+// bind parses the first value of a form field into target. An absent or empty
+// field keeps target's current value, unless mandatory, which populates an
+// error instead. A value that parse rejects populates an error and leaves
+// target untouched.
+func bind[T any](form *FormData, key string, target *T, mandatory bool, parse func(string) (T, error)) *FormData {
+	value := form.value(key)
+	if value == "" {
+		if mandatory {
+			form.append(fmt.Errorf("form field '%s' is required", key))
 		}
 
 		return form
 	}
 
-	return form.mustAssign(key, val[0], target)
-}
-
-// mustMandatoryField binds the target interface with a form field. It
-// populates an error if the value is empty or the "key" does not exist.
-// Currently, only the string, bool, int, float64 and time.Duration types are
-// bindable.
-func (form *FormData) mustMandatoryField(key string, target any) *FormData {
-	val, ok := form.values[key]
-
-	if !ok || val[0] == "" {
-		form.append(
-			fmt.Errorf("form field '%s' is required", key),
-		)
-
-		return form
-	}
-
-	form.mustAssign(key, val[0], target)
-
-	return form
-}
-
-// mustAssign parses the string value and tries to convert it to the target
-// interface real type. Currently, only the string, bool, int, float64 and
-// time.Duration types are bindable.
-func (form *FormData) mustAssign(key, value string, target any) *FormData {
-	var err error
-
-	switch t := (target).(type) {
-	case *string:
-		*t = value
-	case *bool:
-		*t, err = strconv.ParseBool(value)
-	case *int:
-		*t, err = strconv.Atoi(value)
-	case *float64:
-		*t, err = strconv.ParseFloat(value, 64)
-	case *time.Duration:
-		*t, err = time.ParseDuration(value)
-	default:
-		panic("target type not supported")
-	}
-
+	parsed, err := parse(value)
 	if err != nil {
-		form.append(
-			fmt.Errorf("form field '%s' is invalid (got '%s', resulting to %w)", key, value, err),
-		)
+		form.append(&invalidFieldError{key: key, value: value, err: err})
+
+		return form
 	}
+
+	*target = parsed
 
 	return form
 }
 
-// path binds the absolute path of a form data file to a string variable.
-func (form *FormData) path(filename string, target *string) *FormData {
+// path binds the absolute path of a form data file to a string variable. It
+// reports whether the filename was found: an ambiguous one populates an
+// error instead.
+func (form *FormData) path(filename string, target *string) bool {
+	path, ok := form.files[filename]
+	if ok {
+		*target = path
+		return true
+	}
+
+	// See https://github.com/gotenberg/gotenberg/issues/228.
+	var matches []string
 	for name, path := range form.files {
-		// See https://github.com/gotenberg/gotenberg/issues/228.
 		nameLowerExt := strings.TrimSuffix(name, filepath.Ext(name)) + strings.ToLower(filepath.Ext(name))
-		if name == filename || nameLowerExt == filename {
-			*target = path
-			return form
+		if nameLowerExt == filename {
+			matches = append(matches, path)
 		}
 	}
 
-	return form
+	switch len(matches) {
+	case 0:
+		return false
+	case 1:
+		*target = matches[0]
+		return true
+	default:
+		form.append(
+			fmt.Errorf("form file '%s' is ambiguous: %d files differ only by the case of their extension", filename, len(matches)),
+		)
+		return true
+	}
 }
 
 // mandatoryPath binds the absolute path of a form data file to a string
 // variable. It populates an error if the file does not exist.
 func (form *FormData) mandatoryPath(filename string, target *string) *FormData {
-	form.path(filename, target)
-
-	if *target != "" {
+	if form.path(filename, target) {
 		return form
 	}
 
