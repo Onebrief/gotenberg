@@ -489,6 +489,9 @@ func chromiumSwitches(arguments browserArguments, userProfileDirPath, proxyServe
 		"disable-pdf-tagging": true,
 		// See https://github.com/gotenberg/gotenberg/issues/1177.
 		"no-zygote": true,
+		// Onebrief: Chromium's crashpad handler fails with "--database is
+		// required" in containers that drop every capability.
+		"disable-crash-reporter": true,
 		// See https://github.com/gotenberg/gotenberg/issues/1293.
 		"disable-component-update": false,
 		// See https://github.com/gotenberg/gotenberg/issues/1656.

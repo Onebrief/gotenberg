@@ -126,7 +126,6 @@ jobs:
           file: ${{ matrix.dockerfile }}
           build-args: |
             BASE_IMAGE=nexus.int.onebrief.tools/cgr.dev/onebrief.com/gotenberg
-            UNOCONVERTER_BIN_PATH=/usr/bin/unoconv
           push: true
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=image,name=nexus.int.onebrief.tools/ob/gotenberg,push-by-digest=true,name-canonical=true,push=true

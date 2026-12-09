@@ -1,10 +1,9 @@
-ARG GOLANG_VERSION=1.27.3
+ARG GOLANG_VERSION=1.27.4
 # Version embedded in the binary built from our fork; independent of the runtime.
-ARG GOTENBERG_VERSION=8.39.0
+ARG GOTENBERG_VERSION=9.12.0
 ARG BASE_IMAGE=nexus.int.onebrief.tools/cgr.dev/onebrief.com/gotenberg
 # Vendor runtime tag/digest for libraries and tools; we replace its Gotenberg binary.
-ARG BASE_IMAGE_VERSION=8.40.0@sha256:d79bc905ccc803a399c6aeec84d99d8840f86189ace7ae4e1152e800d6c85499
-ARG UNOCONVERTER_BIN_PATH=/usr/bin/unoconv
+ARG BASE_IMAGE_VERSION=9.12.0@sha256:a94d9ca0bff4df332d325d35cdb350ca2cec215494f8a4f0a5c34ac17da437ea
 
 # ----------------------------------------------
 # Gotenberg binary build stage
@@ -27,25 +26,21 @@ RUN go mod download &&\
 COPY cmd ./cmd
 COPY pkg ./pkg
 
-RUN go build -o gotenberg -ldflags "-X 'github.com/gotenberg/gotenberg/v8/cmd.Version=$GOTENBERG_VERSION'" cmd/gotenberg/main.go
+RUN go build -o gotenberg -ldflags "-s -w -X 'github.com/gotenberg/gotenberg/v9/cmd.Version=$GOTENBERG_VERSION'" cmd/gotenberg/main.go
 
 # ----------------------------------------------
 # Copy binary to chainguard base
 # ----------------------------------------------
 FROM $BASE_IMAGE:$BASE_IMAGE_VERSION AS chainguard-base
-ARG UNOCONVERTER_BIN_PATH
 
 COPY --from=binary-stage /home/gotenberg /usr/bin/
 
 COPY cve-fixes/cve-2012-5639/registrymodifications.xcu ~/.config/libreoffice/4/user/registrymodifications.xcu
 
-# puts back in these env vars which are seemingly missing in the 8.15.3 chainguard base
-# they likely baked them into the code...
+# The Chainguard base sets none of the paths the binary reads at startup.
+# Gotenberg 9 drives LibreOffice through lok and no longer uses unoconverter,
+# pdftk, qpdf, exiftool or pdfcpu.
 ENV CHROMIUM_BIN_PATH=/usr/bin/chromium
 ENV CHROMIUM_HYPHEN_DATA_DIR_PATH=/opt/gotenberg/chromium-hyphen-data
 ENV LIBREOFFICE_BIN_PATH=/usr/lib/libreoffice/program/soffice.bin
-ENV UNOCONVERTER_BIN_PATH=$UNOCONVERTER_BIN_PATH
-ENV PDFTK_BIN_PATH=/usr/bin/pdftk
-ENV QPDF_BIN_PATH=/usr/bin/qpdf
-ENV EXIFTOOL_BIN_PATH=/usr/bin/exiftool
-ENV PDFCPU_BIN_PATH=/usr/bin/pdfcpu
+ENV LOK_BIN_PATH=/usr/bin/lok

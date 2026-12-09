@@ -4,15 +4,13 @@
 # Keep the Go version, binary version, base image and runtime pin in step with
 # Dockerfile.bc; ci.yml fails the build if they drift.
 
-ARG GOLANG_VERSION=1.27.3
+ARG GOLANG_VERSION=1.27.4
 # Version embedded in the binary built from our fork; independent of the runtime.
-ARG GOTENBERG_VERSION=8.39.0
+ARG GOTENBERG_VERSION=9.12.0
 ARG BASE_IMAGE=nexus.int.onebrief.tools/cgr.dev/onebrief.com/gotenberg
 # Vendor runtime tag/digest for libraries and tools; we replace its Gotenberg binary.
-ARG BASE_IMAGE_VERSION=8.40.0@sha256:d79bc905ccc803a399c6aeec84d99d8840f86189ace7ae4e1152e800d6c85499
+ARG BASE_IMAGE_VERSION=9.12.0@sha256:a94d9ca0bff4df332d325d35cdb350ca2cec215494f8a4f0a5c34ac17da437ea
 ARG SCRUB_IMAGE=nexus.int.onebrief.tools/cgr.dev/chainguard/wolfi-base:latest
-ARG UNOCONVERTER_BIN_PATH=/usr/bin/unoconv
-ARG GO_BUILD_TAGS=nochromium
 ARG RUNTIME_USER=gotenberg
 ARG RUNTIME_UID=1001
 ARG RUNTIME_GID=1001
@@ -24,7 +22,6 @@ ARG RUNTIME_HOME=/home/gotenberg
 FROM golang:$GOLANG_VERSION AS binary-stage
 
 ARG GOTENBERG_VERSION
-ARG GO_BUILD_TAGS
 ENV CGO_ENABLED=0
 
 # Define the working directory outside of $GOPATH (we're using go modules).
@@ -40,16 +37,14 @@ RUN go mod download &&\
 COPY cmd ./cmd
 COPY pkg ./pkg
 
-RUN go build -tags "$GO_BUILD_TAGS" -o gotenberg -ldflags "-X 'github.com/gotenberg/gotenberg/v8/cmd.Version=$GOTENBERG_VERSION'" cmd/gotenberg/main.go
+# Upstream's LibreOffice-only entry point: it never imports the Chromium module.
+RUN go build -o gotenberg -ldflags "-s -w -X 'github.com/gotenberg/gotenberg/v9/cmd.Version=$GOTENBERG_VERSION'" cmd/gotenberg-libreoffice/main.go
 
-RUN case "$GO_BUILD_TAGS" in \
-  *nochromium*) \
-  if ./gotenberg --help 2>&1 | grep -qi chromium; then \
-  echo "FATAL: binary still exposes Chromium flags despite the nochromium build tag" >&2; \
+# Flag descriptions mention Chromium, so match the flag prefix, not the word.
+RUN if ./gotenberg --help 2>&1 | grep -q -- '--chromium-'; then \
+  echo "FATAL: binary still exposes Chromium flags" >&2; \
   exit 1; \
-  fi; \
-  ;; \
-  esac
+  fi
 
 # ----------------------------------------------
 # Base image stage
@@ -62,7 +57,6 @@ FROM $BASE_IMAGE:$BASE_IMAGE_VERSION AS base-stage
 # ----------------------------------------------
 FROM $SCRUB_IMAGE AS scrub-stage
 
-ARG UNOCONVERTER_BIN_PATH
 ARG RUNTIME_USER
 ARG RUNTIME_UID
 ARG RUNTIME_GID
@@ -80,7 +74,7 @@ RUN chmod +x /usr/local/bin/scrub-chromium.sh &&\
   RUNTIME_GID="$RUNTIME_GID" \
   RUNTIME_HOME="$RUNTIME_HOME" \
   EXPECTED_REVERSE_DEPS="gotenberg" \
-  REQUIRED_PATHS="/usr/bin/tini /usr/lib/libreoffice/program/soffice.bin $UNOCONVERTER_BIN_PATH /usr/bin/pdftk /usr/bin/qpdf /usr/bin/exiftool /usr/bin/pdfcpu" \
+  REQUIRED_PATHS="/usr/bin/tini /usr/lib/libreoffice/program/soffice.bin /usr/bin/lok" \
   /usr/local/bin/scrub-chromium.sh
 
 # ----------------------------------------------
@@ -91,7 +85,6 @@ RUN chmod +x /usr/local/bin/scrub-chromium.sh &&\
 FROM scratch
 
 ARG GOTENBERG_VERSION
-ARG UNOCONVERTER_BIN_PATH
 ARG RUNTIME_USER
 ARG RUNTIME_UID
 ARG RUNTIME_GID
@@ -117,11 +110,7 @@ ENV LC_ALL=C.UTF-8
 # Environment variables required by modules or else - no CHROMIUM_*, that module
 # is not compiled in.
 ENV LIBREOFFICE_BIN_PATH=/usr/lib/libreoffice/program/soffice.bin
-ENV UNOCONVERTER_BIN_PATH=$UNOCONVERTER_BIN_PATH
-ENV PDFTK_BIN_PATH=/usr/bin/pdftk
-ENV QPDF_BIN_PATH=/usr/bin/qpdf
-ENV EXIFTOOL_BIN_PATH=/usr/bin/exiftool
-ENV PDFCPU_BIN_PATH=/usr/bin/pdfcpu
+ENV LOK_BIN_PATH=/usr/bin/lok
 
 # No remote input fetching, no callbacks out. Overridable per deployment.
 ENV API_DISABLE_DOWNLOAD_FROM=true

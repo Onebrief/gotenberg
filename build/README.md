@@ -25,7 +25,7 @@ The `Dockerfile drift` CI job fails if any of these arguments differ.
 
 | Concern                       | Mechanism                                                                                                                   |
 | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| No browser in the binary      | `-tags nochromium` skips `pkg/standard/imports_chromium.go`, so the module is never registered                                |
+| No browser in the binary      | The binary is built from upstream's `cmd/gotenberg-libreoffice`, which never imports the Chromium module                     |
 | No browser in the image       | `build/scrub-chromium.sh` deletes the Chromium package from the extracted root filesystem, then the image is rebuilt `FROM scratch` |
 | No Chromium CVEs in the scan  | The same script removes Chromium's package-database entry and its SPDX document, which is what Grype/Syft read                |
 | No ingress of remote content  | `API_DISABLE_DOWNLOAD_FROM=true`                                                                                             |
@@ -48,9 +48,12 @@ Note that `binary-stage` still pulls the upstream `golang` image from Docker
 Hub. That predates this change and is unchanged here; if the intent is that no
 stage pulls from a public registry, that one needs redirecting too.
 
-The vendor runtime is pinned separately from the forked API binary. Runtime
-8.40.0 supplies the patched Expat packages while the binary retains this
-fork's existing API version. Both Dockerfiles use the same runtime digest.
+The vendor runtime is pinned by tag and digest, separately from the forked API
+binary, and both Dockerfiles use the same runtime digest. Since Gotenberg 9 the
+runtime and the binary must share a major version: the 9.x binary drives
+LibreOffice through `lok` and needs none of the unoconverter, pdftk, qpdf,
+exiftool or pdfcpu binaries that the 8.x runtimes shipped and the 9.x runtimes
+dropped.
 
 ### Why the image is rebuilt `FROM scratch`
 
@@ -76,8 +79,8 @@ names the uid to pass as `--build-arg RUNTIME_UID=`.
 The base image's own `gotenberg` apk package declares a dependency on
 `chromium`, because upstream Gotenberg needs a browser. Removing the Chromium
 package therefore leaves that dependency unsatisfied. This is deliberate and
-inert: the binary that package installed is overwritten by one built with
-`-tags nochromium`, and the image is distroless, so it carries no `apk` that
+inert: the binary that package installed is overwritten by one built from
+`cmd/gotenberg-libreoffice`, and the image is distroless, so it carries no `apk` that
 could ever try to resolve it.
 
 The scrub only tolerates it because `Dockerfile.bc-nochromium` names it in
@@ -141,9 +144,8 @@ of `Dockerfile.bc-nochromium`. The same check on `.Config.Entrypoint`, `.Config.
 
 Each piece is independently reversible.
 
-- Chromium back in the binary: `--build-arg GO_BUILD_TAGS=` (empty). The default
-  `go build` with no tags is byte-for-byte upstream behavior, which is why
-  `pkg/standard/imports.go` opts *out* with a tag rather than opting in.
+- Chromium back in the binary: build `cmd/gotenberg/main.go` instead of
+  `cmd/gotenberg-libreoffice/main.go`, which is what `Dockerfile.bc` does.
 - Webhook callbacks back on: set `WEBHOOK_DISABLE=false` in the deployment.
 - Remote input fetching back on: set `API_DISABLE_DOWNLOAD_FROM=false`.
 

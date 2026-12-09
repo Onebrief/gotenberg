@@ -158,10 +158,6 @@ down: ## Stop all containers
 test-unit: ## Run unit tests
 	go test -race ./...
 
-.PHONY: test-unit-nochromium
-test-unit-nochromium: ## Run unit tests against the Chromium-less build
-	go test -race -tags nochromium ./...
-
 PLATFORM=
 # Variant image to test, such as chromium or libreoffice, tagged
 # GOTENBERG_VERSION-VARIANT. Empty tests the full image.
