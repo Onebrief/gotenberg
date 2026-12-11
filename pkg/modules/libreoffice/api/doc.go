@@ -1,3 +1,3 @@
-// Package api provides a module which manages a LibreOffice instance and
-// interacts with it via the UNO (Universal Network Objects) API.
+// Package api manages a LibreOffice instance, driven through lok, and
+// converts documents to PDF with it.
 package api

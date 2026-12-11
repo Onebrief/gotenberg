@@ -63,16 +63,39 @@ type Validator interface {
 // application.
 type App interface {
 	Start() error
-	// StartupMessage returns a custom message to display on startup. If it
-	// returns an empty string, a default startup message is used instead.
-	StartupMessage() string
 	Stop(ctx context.Context) error
 }
 
-// SystemLogger is a module interface for modules which want to display
-// messages on startup.
-type SystemLogger interface {
-	SystemMessages() []string
+// Ingress is an [App] that takes requests and hands their work to the other
+// apps, such as the API. [StopApps] stops every Ingress before the other apps,
+// so the work in flight completes while the apps it uses still run.
+type Ingress interface {
+	App
+	Ingress()
+}
+
+// Reporter is a module interface for modules which describe their state in
+// the startup summary, once every [App] has started.
+type Reporter interface {
+	Report() Report
+}
+
+// Report is a module's line in the startup summary.
+type Report struct {
+	// Name labels the line, such as "Chromium".
+	Name string
+
+	// Fields describe the module's state, in display order.
+	Fields []ReportField
+}
+
+// ReportField is a fact of a [Report]. Key and Value form the attribute of the
+// startup log record. Text, when set, replaces Value in the terminal summary,
+// where it reads after the [Report] name.
+type ReportField struct {
+	Key   string
+	Value any
+	Text  string
 }
 
 // Debuggable is a module interface for modules which want to provide
@@ -89,7 +112,7 @@ type Debuggable interface {
 //		gotenberg.MustRegisterModule(YourModule{})
 //	}
 //
-// Then, in the main command (github.com/gotenberg/gotenberg/v8/cmd/gotenberg),
+// Then, in the main command (github.com/gotenberg/gotenberg/v9/cmd/gotenberg),
 // import the module:
 //
 //	imports (

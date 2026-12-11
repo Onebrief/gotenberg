@@ -3,290 +3,227 @@ package libreoffice
 import (
 	"errors"
 	"fmt"
+	"log/slog"
+	"maps"
 	"net/http"
 	"slices"
-	"strconv"
+	"strings"
 
-	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v5"
 
-	"github.com/gotenberg/gotenberg/v8/pkg/gotenberg"
-	"github.com/gotenberg/gotenberg/v8/pkg/modules/api"
-	libreofficeapi "github.com/gotenberg/gotenberg/v8/pkg/modules/libreoffice/api"
-	"github.com/gotenberg/gotenberg/v8/pkg/modules/pdfengines"
+	"github.com/gotenberg/gotenberg/v9/pkg/modules/api"
+	libreofficeapi "github.com/gotenberg/gotenberg/v9/pkg/modules/libreoffice/api"
+	"github.com/gotenberg/gotenberg/v9/pkg/modules/pdf"
 )
 
+// unattributableFailureMessage is returned when LibreOffice fails and no
+// client-supplied input is implicated. Its only format verb is the original
+// filename.
+const unattributableFailureMessage = "LibreOffice failed to convert the document '%s'. This is usually a resource issue: increase the container's memory and CPU, or reduce the document's size. The request is valid and may be retried."
+
 // convertRoute returns an [api.Route] which can convert LibreOffice documents
-// to PDF.
-func convertRoute(libreOffice libreofficeapi.Uno, engine gotenberg.PdfEngine) api.Route {
+// to PDF. When the stages extract the text as Markdown, LibreOffice exports a
+// tagged PDF whatever nativeTaggedPdf says.
+func convertRoute(libreOffice libreofficeapi.Converter, processor *pdf.Processor) api.Route {
 	return api.Route{
 		Method:      http.MethodPost,
 		Path:        "/forms/libreoffice/convert",
 		IsMultipart: true,
-		Handler: func(c echo.Context) error {
+		Handler: func(c *echo.Context) error {
 			ctx := c.Get("context").(*api.Context)
-			defaultOptions := libreofficeapi.DefaultOptions()
-
 			form := ctx.FormData()
-			splitMode := pdfengines.FormDataPdfSplitMode(form, false)
-			pdfFormats := pdfengines.FormDataPdfFormats(form)
-			metadata := pdfengines.FormDataPdfMetadata(form, false)
-			userPassword, ownerPassword := pdfengines.FormDataPdfEncrypt(form)
-			embedPaths := pdfengines.FormDataPdfEmbeds(form)
+			stages, files, err := processor.FormDataStages(form)
+			if err != nil {
+				return err
+			}
 
-			zeroValuedSplitMode := gotenberg.SplitMode{}
+			var inputPaths []string
+			options := libreofficeapi.DefaultOptions()
 
-			var (
-				inputPaths                      []string
-				password                        string
-				landscape                       bool
-				nativePageRanges                string
-				updateIndexes                   bool
-				exportFormFields                bool
-				allowDuplicateFieldNames        bool
-				exportBookmarks                 bool
-				exportBookmarksToPdfDestination bool
-				exportPlaceholders              bool
-				exportNotes                     bool
-				exportNotesPages                bool
-				exportOnlyNotesPages            bool
-				exportNotesInMargin             bool
-				convertOooTargetToPdfTarget     bool
-				exportLinksRelativeFsys         bool
-				exportHiddenSlides              bool
-				skipEmptyPages                  bool
-				addOriginalDocumentAsStream     bool
-				singlePageSheets                bool
-				losslessImageCompression        bool
-				quality                         int
-				reduceImageResolution           bool
-				maxImageResolution              int
-				nativePdfFormats                bool
-				merge                           bool
-				flatten                         bool
-			)
+			// A paper size sets the width and height, which paperWidth and
+			// paperHeight then override one at a time. Without any, each
+			// document keeps its own page size.
+			form.PaperSize("paperSize", &options.PaperWidth, &options.PaperHeight)
 
-			err := form.
+			err = form.
 				MandatoryPaths(libreOffice.Extensions(), &inputPaths).
-				String("password", &password, defaultOptions.Password).
-				Bool("landscape", &landscape, defaultOptions.Landscape).
-				String("nativePageRanges", &nativePageRanges, defaultOptions.PageRanges).
-				Bool("updateIndexes", &updateIndexes, defaultOptions.UpdateIndexes).
-				Bool("exportFormFields", &exportFormFields, defaultOptions.ExportFormFields).
-				Bool("allowDuplicateFieldNames", &allowDuplicateFieldNames, defaultOptions.AllowDuplicateFieldNames).
-				Bool("exportBookmarks", &exportBookmarks, defaultOptions.ExportBookmarks).
-				Bool("exportBookmarksToPdfDestination", &exportBookmarksToPdfDestination, defaultOptions.ExportBookmarksToPdfDestination).
-				Bool("exportPlaceholders", &exportPlaceholders, defaultOptions.ExportPlaceholders).
-				Bool("exportNotes", &exportNotes, defaultOptions.ExportNotes).
-				Bool("exportNotesPages", &exportNotesPages, defaultOptions.ExportNotesPages).
-				Bool("exportOnlyNotesPages", &exportOnlyNotesPages, defaultOptions.ExportOnlyNotesPages).
-				Bool("exportNotesInMargin", &exportNotesInMargin, defaultOptions.ExportNotesInMargin).
-				Bool("convertOooTargetToPdfTarget", &convertOooTargetToPdfTarget, defaultOptions.ConvertOooTargetToPdfTarget).
-				Bool("exportLinksRelativeFsys", &exportLinksRelativeFsys, defaultOptions.ExportLinksRelativeFsys).
-				Bool("exportHiddenSlides", &exportHiddenSlides, defaultOptions.ExportHiddenSlides).
-				Bool("skipEmptyPages", &skipEmptyPages, defaultOptions.SkipEmptyPages).
-				Bool("addOriginalDocumentAsStream", &addOriginalDocumentAsStream, defaultOptions.AddOriginalDocumentAsStream).
-				Bool("singlePageSheets", &singlePageSheets, defaultOptions.SinglePageSheets).
-				Bool("losslessImageCompression", &losslessImageCompression, defaultOptions.LosslessImageCompression).
-				Custom("quality", func(value string) error {
-					if value == "" {
-						quality = defaultOptions.Quality
-						return nil
+				String("password", &options.Password).
+				Custom("locale", into(&options.Locale, parseLocale)).
+				Bool("landscape", &options.Landscape).
+				Inches("paperWidth", &options.PaperWidth).
+				Inches("paperHeight", &options.PaperHeight).
+				String("nativePages", &options.PageRanges).
+				Bool("updateIndexes", &options.UpdateIndexes).
+				Bool("exportFormFields", &options.ExportFormFields).
+				Bool("allowDuplicateFieldNames", &options.AllowDuplicateFieldNames).
+				Bool("nativeBookmarks", &options.ExportBookmarks).
+				Bool("exportBookmarksToPdfDestination", &options.ExportBookmarksToPdfDestination).
+				Bool("exportPlaceholders", &options.ExportPlaceholders).
+				Bool("exportNotes", &options.ExportNotes).
+				Bool("exportNotesPages", &options.ExportNotesPages).
+				Bool("exportOnlyNotesPages", &options.ExportOnlyNotesPages).
+				Bool("exportNotesInMargin", &options.ExportNotesInMargin).
+				Bool("showTrackedChanges", &options.ShowTrackedChanges).
+				Bool("failOnMissingFonts", &options.FailOnMissingFonts).
+				Bool("convertOooTargetToPdfTarget", &options.ConvertOooTargetToPdfTarget).
+				Bool("exportLinksRelativeFsys", &options.ExportLinksRelativeFsys).
+				Bool("exportHiddenSlides", &options.ExportHiddenSlides).
+				Bool("skipEmptyPages", &options.SkipEmptyPages).
+				Bool("addOriginalDocumentAsStream", &options.AddOriginalDocumentAsStream).
+				Bool("singlePage", &options.SinglePageSheets).
+				Bool("nativeTaggedPdf", &options.GenerateTaggedPdf).
+				Custom("initialView", into(&options.InitialView, initialViews.parse)).
+				Int("initialPage", &options.InitialPage, api.Min(1)).
+				Custom("magnification", into(&options.Magnification, magnifications.parse)).
+				Int("zoom", &options.Zoom, api.Min(1)).
+				Custom("pageLayout", into(&options.PageLayout, pageLayouts.parse)).
+				Bool("resizeWindowToInitialPage", &options.ResizeWindowToInitialPage).
+				Bool("centerWindow", &options.CenterWindow).
+				Bool("openInFullScreenMode", &options.OpenInFullScreenMode).
+				Bool("displayPDFDocumentTitle", &options.DisplayPDFDocumentTitle).
+				Bool("hideViewerMenubar", &options.HideViewerMenubar).
+				Bool("hideViewerToolbar", &options.HideViewerToolbar).
+				Bool("hideViewerWindowControls", &options.HideViewerWindowControls).
+				Bool("useTransitionEffects", &options.UseTransitionEffects).
+				Int("openBookmarkLevels", &options.OpenBookmarkLevels, func(value int) error {
+					if value != -1 && (value < 1 || value > 10) {
+						return errors.New("want -1, or 1 to 10")
 					}
-
-					intValue, err := strconv.Atoi(value)
-					if err != nil {
-						return err
-					}
-
-					if intValue < 1 {
-						return errors.New("value is inferior to 1")
-					}
-
-					if intValue > 100 {
-						return errors.New("value is superior to 100")
-					}
-
-					quality = intValue
 					return nil
 				}).
-				Bool("reduceImageResolution", &reduceImageResolution, defaultOptions.ReduceImageResolution).
-				Custom("maxImageResolution", func(value string) error {
-					if value == "" {
-						maxImageResolution = defaultOptions.MaxImageResolution
-						return nil
+				Bool("nativeLosslessImageCompression", &options.LosslessImageCompression).
+				Int("nativeQuality", &options.Quality, api.Min(1), api.Max(100)).
+				Bool("nativeReduceImageResolution", &options.ReduceImageResolution).
+				Int("nativeMaxImageResolution", &options.MaxImageResolution, api.OneOf(75, 150, 300, 600, 1200)).
+				String("nativeWatermarkText", &options.NativeWatermarkText).
+				Custom("nativeWatermarkColor", into(&options.NativeWatermarkColor, parseColor)).
+				Int("nativeWatermarkFontSize", &options.NativeWatermarkFontHeight, api.Min(0)).
+				Custom("nativeWatermarkRotation", intoPointer(&options.NativeWatermarkRotateAngle, parseRotation)).
+				String("nativeWatermarkFont", &options.NativeWatermarkFontName).
+				String("nativeTiledWatermarkText", &options.NativeTiledWatermarkText).
+				String("nativePdfa", &options.PdfFormats.PdfA).
+				Custom("nativePdfua", func(value string) error {
+					switch value {
+					case "":
+					case pdfuaProfile:
+						options.PdfFormats.PdfUa = true
+					default:
+						return fmt.Errorf("want %s; for PDF/UA-2, add a remediate stage", pdfuaProfile)
 					}
 
-					intValue, err := strconv.Atoi(value)
-					if err != nil {
-						return err
-					}
-
-					if !slices.Contains([]int{75, 150, 300, 600, 1200}, intValue) {
-						return errors.New("value is not 75, 150, 300, 600 or 1200")
-					}
-
-					maxImageResolution = intValue
 					return nil
 				}).
-				Bool("nativePdfFormats", &nativePdfFormats, true).
-				Bool("merge", &merge, false).
-				Bool("flatten", &flatten, false).
+				RejectUnknown(formFieldHint(form)).
 				Validate()
 			if err != nil {
 				return fmt.Errorf("validate form data: %w", err)
 			}
 
+			if (options.PaperWidth == 0) != (options.PaperHeight == 0) {
+				return api.NewSentinelHttpError(
+					http.StatusBadRequest,
+					"Invalid form data: set 'paperSize', or both 'paperWidth' and 'paperHeight'",
+				)
+			}
+
+			// LibreOffice draws the tiled watermark only when the plain
+			// watermark text is empty, so it would silently drop one of them.
+			if options.NativeWatermarkText != "" && options.NativeTiledWatermarkText != "" {
+				return api.NewSentinelHttpError(
+					http.StatusBadRequest,
+					"Invalid form data: set 'nativeWatermarkText' or 'nativeTiledWatermarkText', not both",
+				)
+			}
+
+			// A file a stage reads, such as a stamp image, is not a document to
+			// convert, although LibreOffice may read its format.
+			referenced := slices.Collect(maps.Values(files))
+			inputPaths = slices.DeleteFunc(inputPaths, func(path string) bool {
+				return slices.Contains(referenced, path)
+			})
+			if len(inputPaths) == 0 {
+				return api.NewSentinelHttpError(
+					http.StatusBadRequest,
+					"Invalid form data: no document to convert; every uploaded file is read by a stage",
+				)
+			}
+
+			err = options.PdfFormats.Validate()
+			if err != nil {
+				return api.WrapError(
+					fmt.Errorf("validate PDF formats: %w", err),
+					api.NewSentinelHttpError(
+						http.StatusBadRequest,
+						fmt.Sprintf("Invalid form data: form field 'nativePdfa' is invalid (got '%s', want PDF/A-1b, PDF/A-2b, PDF/A-3b or PDF/A-4).", options.PdfFormats.PdfA),
+					),
+				)
+			}
+
+			// LibreOffice exports PDF/A-4 with PDF/UA as a PDF/UA-2 file
+			// that fails PDF/UA-2, while a remediate stage writes one that
+			// conforms to both.
+			if options.PdfFormats.PdfA == libreofficeapi.PdfA4 && options.PdfFormats.PdfUa {
+				return api.NewSentinelHttpError(
+					http.StatusBadRequest,
+					`Invalid form data: form field 'nativePdfa' PDF/A-4 cannot be combined with 'nativePdfua': LibreOffice then claims PDF/UA-2 without meeting it; remove both and add {"op":"remediate","profile":["PDF/A-4","PDF/UA-2"]} to 'stages'`,
+				)
+			}
+
+			// Markdown reads its headings, lists and tables from the structure
+			// tree, which LibreOffice writes into a tagged PDF only: without
+			// it, Markdown has the layout alone to read.
+			if stages.ExtractsMarkdown() && !options.GenerateTaggedPdf {
+				ctx.Log().DebugContext(ctx, "Markdown extraction requested, enabling tagged PDF because Markdown reads the structure tree")
+				options.GenerateTaggedPdf = true
+			}
+
 			outputPaths := make([]string, len(inputPaths))
 			for i, inputPath := range inputPaths {
-				outputPaths[i] = ctx.GeneratePath(".pdf")
-				options := libreofficeapi.Options{
-					Password:                        password,
-					Landscape:                       landscape,
-					PageRanges:                      nativePageRanges,
-					UpdateIndexes:                   updateIndexes,
-					ExportFormFields:                exportFormFields,
-					AllowDuplicateFieldNames:        allowDuplicateFieldNames,
-					ExportBookmarks:                 exportBookmarks,
-					ExportBookmarksToPdfDestination: exportBookmarksToPdfDestination,
-					ExportPlaceholders:              exportPlaceholders,
-					ExportNotes:                     exportNotes,
-					ExportNotesPages:                exportNotesPages,
-					ExportOnlyNotesPages:            exportOnlyNotesPages,
-					ExportNotesInMargin:             exportNotesInMargin,
-					ConvertOooTargetToPdfTarget:     convertOooTargetToPdfTarget,
-					ExportLinksRelativeFsys:         exportLinksRelativeFsys,
-					ExportHiddenSlides:              exportHiddenSlides,
-					SkipEmptyPages:                  skipEmptyPages,
-					AddOriginalDocumentAsStream:     addOriginalDocumentAsStream,
-					SinglePageSheets:                singlePageSheets,
-					LosslessImageCompression:        losslessImageCompression,
-					Quality:                         quality,
-					ReduceImageResolution:           reduceImageResolution,
-					MaxImageResolution:              maxImageResolution,
-				}
+				filename := ctx.OriginalFilename(inputPath)
 
-				if nativePdfFormats && splitMode == zeroValuedSplitMode {
-					// Only natively apply given PDF formats if we're not
-					// splitting the PDF later.
-					options.PdfFormats = pdfFormats
-				}
+				// document.docx -> document.docx.pdf, which names the output,
+				// or the archive entry, and the parts of a split.
+				outputPaths[i] = ctx.GeneratePathFromFilename(filename + ".pdf")
 
-				err = libreOffice.Pdf(ctx, ctx.Log(), inputPath, outputPaths[i], options)
+				// The filename tells which document a warning, such as one
+				// about missing fonts, is about.
+				err = libreOffice.Pdf(ctx, ctx.Log().With(slog.String("filename", filename)), inputPath, outputPaths[i], options)
 				if err != nil {
-					if errors.Is(err, libreofficeapi.ErrInvalidPdfFormats) {
-						return api.WrapError(
-							fmt.Errorf("convert to PDF: %w", err),
-							api.NewSentinelHttpError(
-								http.StatusBadRequest,
-								fmt.Sprintf("A PDF format in '%+v' is not supported", pdfFormats),
-							),
-						)
+					// Blame the client only when one of its inputs is actually
+					// implicated, since the server is the only remaining
+					// explanation otherwise. A password failure aborts on
+					// import, before the export filter applies any page range.
+					// See https://github.com/gotenberg/gotenberg/issues/1588.
+					var sentinel api.SentinelHttpError
+					var missingFonts *libreofficeapi.MissingFontsError
+					switch {
+					case errors.Is(err, libreofficeapi.ErrInvalidPassword):
+						sentinel = api.NewSentinelHttpError(http.StatusBadRequest, fmt.Sprintf("The password for the document '%s' is incorrect. Check the 'password' form field.", filename))
+					case errors.Is(err, libreofficeapi.ErrLoadFailed) && options.Password == "" && libreofficeapi.DetectPasswordProtection(inputPath) == libreofficeapi.PasswordProtectionRequired:
+						sentinel = api.NewSentinelHttpError(http.StatusBadRequest, fmt.Sprintf("The document '%s' is password-protected. Provide its password in the 'password' form field.", filename))
+					case errors.Is(err, libreofficeapi.ErrLoadFailed):
+						sentinel = api.NewSentinelHttpError(http.StatusBadRequest, fmt.Sprintf("LibreOffice could not read the document '%s'. Ensure the file is not corrupted and that its extension matches its actual format.", filename))
+					case errors.Is(err, libreofficeapi.ErrSaveFailed) && options.PageRanges != "":
+						sentinel = api.NewSentinelHttpError(http.StatusBadRequest, fmt.Sprintf("LibreOffice could not apply the pages '%s' to the document '%s'. Check the 'nativePages' form field; valid values look like '1-4', '2' or '1,3,5-7'.", options.PageRanges, filename))
+					case errors.As(err, &missingFonts):
+						sentinel = api.NewSentinelHttpError(http.StatusConflict, fmt.Sprintf("The document '%s' uses fonts that are not installed: %s. Install them on the server, or remove the 'failOnMissingFonts' form field to convert with replacement fonts.", filename, strings.Join(missingFonts.Fonts, ", ")))
+					case errors.Is(err, libreofficeapi.ErrMemoryLimitExceeded):
+						// The same document exceeds the limit again: a 4xx
+						// tells the client not to retry it as is.
+						sentinel = api.NewSentinelHttpError(http.StatusUnprocessableEntity, fmt.Sprintf("LibreOffice exceeded its memory limit converting the document '%s'. Reduce the document, or raise --libreoffice-max-memory (env LIBREOFFICE_MAX_MEMORY) on the server.", filename))
+					case errors.Is(err, libreofficeapi.ErrSaveFailed), errors.Is(err, libreofficeapi.ErrCrashed):
+						sentinel = api.NewSentinelHttpError(http.StatusInternalServerError, fmt.Sprintf(unattributableFailureMessage, filename))
+					default:
+						return fmt.Errorf("convert to PDF: %w", err)
 					}
 
-					if errors.Is(err, libreofficeapi.ErrUnoException) {
-						return api.WrapError(
-							fmt.Errorf("convert to PDF: %w", err),
-							api.NewSentinelHttpError(http.StatusBadRequest, fmt.Sprintf("LibreOffice failed to process a document: possible causes include malformed page ranges '%s' (nativePageRanges), or, if a password has been provided, it may not be required. In any case, the exact cause is uncertain.", options.PageRanges)),
-						)
-					}
-
-					if errors.Is(err, libreofficeapi.ErrRuntimeException) {
-						return api.WrapError(
-							fmt.Errorf("convert to PDF: %w", err),
-							api.NewSentinelHttpError(http.StatusBadRequest, "LibreOffice failed to process a document: a password may be required, or, if one has been given, it is invalid. In any case, the exact cause is uncertain."),
-						)
-					}
-
-					return fmt.Errorf("convert to PDF: %w", err)
+					return api.WrapError(fmt.Errorf("convert to PDF: %w", err), sentinel)
 				}
 			}
 
-			if merge {
-				outputPath, err := pdfengines.MergeStub(ctx, engine, outputPaths)
-				if err != nil {
-					return fmt.Errorf("merge PDFs: %w", err)
-				}
-
-				// Only one output path.
-				outputPaths = []string{outputPath}
-			}
-
-			if splitMode != zeroValuedSplitMode {
-				if !merge {
-					// document.docx -> document.docx.pdf, so that split naming
-					// document.docx_0.pdf, etc.
-					for i, inputPath := range inputPaths {
-						outputPath := fmt.Sprintf("%s.pdf", inputPath)
-
-						err = ctx.Rename(outputPaths[i], outputPath)
-						if err != nil {
-							return fmt.Errorf("rename output path: %w", err)
-						}
-
-						outputPaths[i] = outputPath
-					}
-				}
-
-				outputPaths, err = pdfengines.SplitPdfStub(ctx, engine, splitMode, outputPaths)
-				if err != nil {
-					return fmt.Errorf("split PDFs: %w", err)
-				}
-			}
-
-			if !nativePdfFormats || (nativePdfFormats && splitMode != zeroValuedSplitMode) {
-				convertOutputPaths, err := pdfengines.ConvertStub(ctx, engine, pdfFormats, outputPaths)
-				if err != nil {
-					return fmt.Errorf("convert PDFs: %w", err)
-				}
-
-				if splitMode != zeroValuedSplitMode {
-					// The PDF has been split and split parts have been converted to
-					// specific formats. We want to keep the split naming.
-					for i, convertOutputPath := range convertOutputPaths {
-						err = ctx.Rename(convertOutputPath, outputPaths[i])
-						if err != nil {
-							return fmt.Errorf("rename output path: %w", err)
-						}
-					}
-				} else {
-					outputPaths = convertOutputPaths
-				}
-			}
-
-			err = pdfengines.EmbedFilesStub(ctx, engine, embedPaths, outputPaths)
+			outputPaths, err = processor.Run(ctx, stages, outputPaths, files)
 			if err != nil {
-				return fmt.Errorf("embed files into PDFs: %w", err)
-			}
-
-			err = pdfengines.WriteMetadataStub(ctx, engine, metadata, outputPaths)
-			if err != nil {
-				return fmt.Errorf("write metadata: %w", err)
-			}
-
-			if flatten {
-				err = pdfengines.FlattenStub(ctx, engine, outputPaths)
-				if err != nil {
-					return fmt.Errorf("flatten PDFs: %w", err)
-				}
-			}
-
-			err = pdfengines.EncryptPdfStub(ctx, engine, userPassword, ownerPassword, outputPaths)
-			if err != nil {
-				return fmt.Errorf("encrypt PDFs: %w", err)
-			}
-
-			if len(outputPaths) > 1 && splitMode == zeroValuedSplitMode {
-				// If .zip archive, document.docx -> document.docx.pdf.
-				for i, inputPath := range inputPaths {
-					outputPath := fmt.Sprintf("%s.pdf", inputPath)
-
-					err = ctx.Rename(outputPaths[i], outputPath)
-					if err != nil {
-						return fmt.Errorf("rename output path: %w", err)
-					}
-
-					outputPaths[i] = outputPath
-				}
+				return fmt.Errorf("run stages: %w", err)
 			}
 
 			err = ctx.AddOutputPaths(outputPaths...)

@@ -1,6 +1,15 @@
 package chromium
 
-import "testing"
+import (
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/chromedp/cdproto/cdp"
+	"github.com/chromedp/cdproto/network"
+	"github.com/chromedp/cdproto/runtime"
+	"github.com/chromedp/cdproto/target"
+)
 
 func TestNormalizeDomain(t *testing.T) {
 	tests := []struct {
@@ -59,5 +68,197 @@ func TestShouldCheckResourceHttpStatusCode_IgnoreDomains(t *testing.T) {
 func TestShouldCheckResourceHttpStatusCode_NonHTTPURL(t *testing.T) {
 	if !shouldCheckResourceHttpStatusCode("data:text/plain,hello", nil) {
 		t.Fatalf("expected data: URL to be checked (no host filtering possible)")
+	}
+}
+
+func TestIsAllowedFileSubResource(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		rawURL   string
+		prefixes []string
+		want     bool
+	}{
+		{
+			name:     "empty prefix list default denies",
+			rawURL:   "file:///tmp/work-uuid/request-uuid/index.html",
+			prefixes: nil,
+			want:     false,
+		},
+		{
+			name:     "match within the sole prefix",
+			rawURL:   "file:///tmp/work-uuid/request-uuid/index.html",
+			prefixes: []string{"/tmp/work-uuid/request-uuid"},
+			want:     true,
+		},
+		{
+			name:     "sibling request directory rejected",
+			rawURL:   "file:///tmp/work-uuid/other-request-uuid/secret.html",
+			prefixes: []string{"/tmp/work-uuid/request-uuid"},
+			want:     false,
+		},
+		{
+			name:     "parent tmp directory rejected",
+			rawURL:   "file:///tmp/",
+			prefixes: []string{"/tmp/work-uuid/request-uuid"},
+			want:     false,
+		},
+		{
+			name:     "match among several prefixes",
+			rawURL:   "file:///tmp/work-uuid/request-b/asset.css",
+			prefixes: []string{"/tmp/work-uuid/request-a", "/tmp/work-uuid/request-b"},
+			want:     true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isAllowedFileSubResource(tc.rawURL, tc.prefixes); got != tc.want {
+				t.Fatalf("isAllowedFileSubResource(%q, %v) = %v, want %v", tc.rawURL, tc.prefixes, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestFormatConsoleMessage pins how console call arguments render in the
+// error response of "failOnConsoleMessageTypes".
+// See https://github.com/gotenberg/gotenberg/issues/1667.
+func TestFormatConsoleMessage(t *testing.T) {
+	tests := []struct {
+		name string
+		args []*runtime.RemoteObject
+		want string
+	}{
+		{name: "no arguments", args: nil, want: ""},
+		{name: "string is unquoted", args: []*runtime.RemoteObject{{Type: runtime.TypeString, Value: []byte(`"an error message"`)}}, want: "an error message"},
+		{name: "escaped string", args: []*runtime.RemoteObject{{Type: runtime.TypeString, Value: []byte(`"line 1\nline 2"`)}}, want: "line 1\nline 2"},
+		{name: "number", args: []*runtime.RemoteObject{{Type: runtime.TypeNumber, Value: []byte(`42`)}}, want: "42"},
+		{name: "unserializable", args: []*runtime.RemoteObject{{Type: runtime.TypeNumber, UnserializableValue: "NaN"}}, want: "NaN"},
+		{name: "object", args: []*runtime.RemoteObject{{Type: runtime.TypeObject, Description: "Error: boom"}}, want: "Error: boom"},
+		{name: "undefined", args: []*runtime.RemoteObject{{Type: runtime.TypeUndefined}}, want: "undefined"},
+		{name: "nil argument", args: []*runtime.RemoteObject{nil, {Type: runtime.TypeString, Value: []byte(`"foo"`)}}, want: "foo"},
+		{
+			name: "several arguments",
+			args: []*runtime.RemoteObject{
+				{Type: runtime.TypeString, Value: []byte(`"total:"`)},
+				{Type: runtime.TypeNumber, Value: []byte(`3`)},
+				{Type: runtime.TypeBoolean, Value: []byte(`true`)},
+			},
+			want: "total: 3 true",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := formatConsoleMessage(tt.args); got != tt.want {
+				t.Fatalf("formatConsoleMessage() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestFormatConsoleMessage_Truncates guards the size cap: a long message is cut
+// to [maxConsoleMessageLength] bytes on a rune boundary.
+func TestFormatConsoleMessage_Truncates(t *testing.T) {
+	// "é" is two bytes, so the cut lands in the middle of a rune.
+	long := "a" + strings.Repeat("é", maxConsoleMessageLength)
+	got := formatConsoleMessage([]*runtime.RemoteObject{{Type: runtime.TypeString, Value: []byte(`"` + long + `"`)}})
+
+	if !strings.HasSuffix(got, "...") {
+		t.Fatalf("formatConsoleMessage() = %q, want a truncated message", got)
+	}
+	if len(got) > maxConsoleMessageLength+len("...") {
+		t.Errorf("len = %d, want at most %d", len(got), maxConsoleMessageLength+len("..."))
+	}
+	if !utf8.ValidString(got) {
+		t.Error("truncated message is not valid UTF-8")
+	}
+}
+
+func TestWebSocketHostPort(t *testing.T) {
+	for _, tc := range []struct {
+		url  string
+		want string
+		ok   bool
+	}{
+		{"wss://Denied.Example/ws", "denied.example:443", true},
+		{"ws://denied.example/ws", "denied.example:80", true},
+		{"wss://denied.example:8443/ws", "denied.example:8443", true},
+		{"ws://[::1]:9000/", "[::1]:9000", true},
+		{"https://denied.example/", "", false},
+		{"wss:///ws", "", false},
+	} {
+		t.Run(tc.url, func(t *testing.T) {
+			got, ok := webSocketHostPort(tc.url)
+			if got != tc.want || ok != tc.ok {
+				t.Fatalf("webSocketHostPort(%q) = %q, %t; want %q, %t", tc.url, got, ok, tc.want, tc.ok)
+			}
+		})
+	}
+}
+
+// TestIsMainPageResponse pins how a response is told to be the main page's: by
+// the frame that loads it, the main frame's ID being the target's, and never
+// by its URL, which Chromium normalizes and redirects change.
+func TestIsMainPageResponse(t *testing.T) {
+	const tab target.ID = "TAB"
+
+	response := func(resourceType network.ResourceType, frameID cdp.FrameID, url string) *network.EventResponseReceived {
+		return &network.EventResponseReceived{
+			Type:     resourceType,
+			FrameID:  frameID,
+			Response: &network.Response{URL: url, Status: 404},
+		}
+	}
+
+	for _, tc := range []struct {
+		name     string
+		ev       *network.EventResponseReceived
+		targetID target.ID
+		want     bool
+	}{
+		{name: "main frame document", ev: response(network.ResourceTypeDocument, "TAB", "https://example.com/"), targetID: tab, want: true},
+		{name: "main frame document after a redirect", ev: response(network.ResourceTypeDocument, "TAB", "https://www.example.com/target"), targetID: tab, want: true},
+		{name: "iframe document", ev: response(network.ResourceTypeDocument, "IFRAME", "https://example.com/missing"), targetID: tab, want: false},
+		{name: "main frame script", ev: response(network.ResourceTypeScript, "TAB", "https://example.com/app.js"), targetID: tab, want: false},
+		{name: "main frame image", ev: response(network.ResourceTypeImage, "TAB", "https://example.com/logo.png"), targetID: tab, want: false},
+		{name: "unknown target", ev: response(network.ResourceTypeDocument, "", "https://example.com/"), targetID: "", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isMainPageResponse(tc.ev, tc.targetID); got != tc.want {
+				t.Errorf("isMainPageResponse() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestStatusLine pins the status of a failing response: never a trailing
+// ": ", which an empty reason phrase over HTTP/2 used to leave.
+func TestStatusLine(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		code     int64
+		reported string
+		want     string
+	}{
+		{name: "standard code over HTTP/1.1", code: 404, reported: "Not Found", want: "404: Not Found"},
+		{name: "standard code over HTTP/2", code: 404, reported: "", want: "404: Not Found"},
+		{name: "standard code with a custom phrase", code: 503, reported: "Down For Maintenance", want: "503: Service Unavailable"},
+		{name: "non-standard code with a phrase", code: 599, reported: "Network Connect Timeout", want: "599: Network Connect Timeout"},
+		{name: "non-standard code without a phrase", code: 599, reported: "", want: "599"},
+		{name: "non-standard code with a blank phrase", code: 499, reported: "  ", want: "499"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := statusLine(tc.code, tc.reported); got != tc.want {
+				t.Errorf("statusLine(%d, %q) = %q, want %q", tc.code, tc.reported, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestExtraHttpHeaderNames(t *testing.T) {
+	got := extraHttpHeaderNames([]ExtraHttpHeader{
+		{Name: "Authorization", Value: "Bearer secret"},
+		{Name: "X-Tenant", Value: "acme"},
+	})
+	if got != "Authorization, X-Tenant" {
+		t.Errorf("extraHttpHeaderNames() = %q, want %q", got, "Authorization, X-Tenant")
 	}
 }

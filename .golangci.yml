@@ -24,26 +24,39 @@ linters:
     - ineffassign
     - misspell
     - prealloc
-    - promlinter
     - staticcheck
     - testableexamples
     - tparallel
     - unconvert
     - unused
+    - sloglint
     - usetesting
+    - gocritic
+    - godoclint
     - wastedassign
     - whitespace
+  settings:
+    godoclint:
+      default: basic
+      enable:
+        - require-doc
+        - require-pkg-doc
+        - start-with-name
+      options:
+        require-doc:
+          ignore-unexported: true
   exclusions:
     generated: lax
+    rules:
+      # A verbatim copy of otelhttp's generated internal package.
+      - path: pkg/gotenberg/semconv/
+        linters:
+          - godoclint
     presets:
       - comments
       - common-false-positives
       - legacy
       - std-error-handling
-    paths:
-      - third_party$
-      - builtin$
-      - examples$
 formatters:
   enable:
     - gci
@@ -55,11 +68,7 @@ formatters:
       sections:
         - standard
         - default
-        - prefix(github.com/gotenberg/gotenberg/v8)
+        - prefix(github.com/gotenberg/gotenberg/v9)
       custom-order: true
   exclusions:
     generated: lax
-    paths:
-      - third_party$
-      - builtin$
-      - examples$

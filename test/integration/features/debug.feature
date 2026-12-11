@@ -18,48 +18,32 @@ Feature: /debug
         "version": "{version}",
         "timezone": "UTC",
         "architecture": "ignore",
-        "modules": [
-          "api",
-          "chromium",
-          "exiftool",
-          "libreoffice",
-          "libreoffice-api",
-          "libreoffice-pdfengine",
-          "logging",
-          "pdfcpu",
-          "pdfengines",
-          "pdftk",
-          "prometheus",
-          "qpdf",
-          "webhook"
-        ],
+        "modules": ["api", "chromium", "libreoffice", "libreoffice-api", "pdf", "webhook"],
         "modules_additional_data": {
           "chromium": {
             "version": "ignore"
           },
-          "exiftool": {
-            "version": "ignore"
-          },
           "libreoffice-api": {
-            "version": "ignore"
+            "version": "ignore",
+            "lok_version": "ignore"
           },
-          "pdfcpu": {
-            "version": "ignore"
-          },
-          "pdftk": {
-            "version": "ignore"
-          },
-          "qpdf": {
-            "version": "ignore"
+          "pdf": {
+            "litho_version": "ignore"
           }
         },
         "flags": {
           "api-bind-ip": "",
           "api-body-limit": "",
+          "api-correlation-id-header": "Gotenberg-Trace",
           "api-disable-download-from": "false",
-          "api-disable-health-check-logging": "false",
-          "api-download-from-allow-list": "",
-          "api-download-from-deny-list": "",
+          "api-disable-debug-route-telemetry": "true",
+          "api-disable-health-check-route-telemetry": "true",
+          "api-disable-root-route-telemetry": "true",
+          "api-disable-version-route-telemetry": "true",
+          "api-download-from-allow-list": "[.+]",
+          "api-download-from-deny-list": "[]",
+          "api-download-from-deny-private-ips": "false",
+          "api-download-from-deny-public-ips": "false",
           "api-download-from-max-retry": "4",
           "api-enable-basic-auth": "false",
           "api-enable-debug-route": "true",
@@ -70,54 +54,60 @@ Feature: /debug
           "api-timeout": "30s",
           "api-tls-cert-file": "",
           "api-tls-key-file": "",
-          "api-trace-header": "Gotenberg-Trace",
           "chromium-allow-file-access-from-files": "false",
           "chromium-allow-insecure-localhost": "false",
-          "chromium-allow-list": "",
+          "chromium-allow-list": "[.+]",
           "chromium-auto-start": "false",
           "chromium-clear-cache": "false",
           "chromium-clear-cookies": "false",
-          "chromium-deny-list": "^file:(?!//\\/tmp/).*",
+          "chromium-clear-storage": "false",
+          "chromium-deny-list": "[^file:(?!//\\/tmp/).*]",
+          "chromium-deny-private-ips": "false",
+          "chromium-deny-public-ips": "false",
           "chromium-disable-javascript": "false",
           "chromium-disable-routes": "false",
           "chromium-disable-web-security": "false",
           "chromium-host-resolver-rules": "",
           "chromium-ignore-certificate-errors": "false",
-          "chromium-incognito": "false",
+          "chromium-idle-shutdown-timeout": "0s",
           "chromium-max-concurrency": "6",
+          "chromium-max-memory": "",
           "chromium-max-queue-size": "0",
           "chromium-proxy-server": "",
           "chromium-restart-after": "100",
+          "chromium-shared-browser-context": "false",
           "chromium-start-timeout": "20s",
           "gotenberg-build-debug-data": "true",
           "gotenberg-graceful-shutdown-duration": "30s",
           "libreoffice-auto-start": "false",
           "libreoffice-disable-routes": "false",
+          "libreoffice-idle-shutdown-timeout": "0s",
+          "libreoffice-max-memory": "",
           "libreoffice-max-queue-size": "0",
           "libreoffice-restart-after": "10",
           "libreoffice-start-timeout": "20s",
           "log-fields-prefix": "",
-          "log-format": "auto",
           "log-level": "info",
-          "pdfengines-convert-engines": "[libreoffice-pdfengine]",
-          "pdfengines-disable-routes": "false",
-          "pdfengines-engines": "[]",
-          "pdfengines-flatten-engines": "[qpdf]",
-          "pdfengines-merge-engines": "[qpdf,pdfcpu,pdftk]",
-          "pdfengines-read-metadata-engines": "[exiftool]",
-          "pdfengines-split-engines": "[pdfcpu,qpdf,pdftk]",
-          "pdfengines-write-metadata-engines": "[exiftool]",
-          "prometheus-collect-interval": "1s",
-          "prometheus-disable-collect": "false",
-          "prometheus-disable-route-logging": "false",
-          "prometheus-namespace": "gotenberg",
-          "prometheus-metrics-path": "/prometheus/metrics",
-          "webhook-allow-list": "",
+          "log-std-enable-gcp-fields": "false",
+          "log-std-format": "auto",
+          "pdf-allow-list": "[]",
+          "pdf-deny-list": "[]",
+          "pdf-deny-private-ips": "false",
+          "pdf-deny-public-ips": "false",
+          "pdf-disable-routes": "false",
+          "pdf-disable-stages": "false",
+          "pdf-enable-environment-proxy": "false",
+          "pdf-max-concurrency": "1",
+          "pdf-max-embedded-file-bytes": "",
+          "pdf-max-image-pixels": "0",
+          "pdf-max-render-pixels": "0",
+          "pdf-max-stream-bytes": "",
+          "webhook-allow-list": "[.+]",
           "webhook-client-timeout": "30s",
-          "webhook-deny-list": "",
+          "webhook-deny-list": "[]",
+          "webhook-deny-private-ips": "false",
+          "webhook-deny-public-ips": "false",
           "webhook-disable": "false",
-          "webhook-error-allow-list": "",
-          "webhook-error-deny-list": "",
           "webhook-max-retry": "4",
           "webhook-retry-max-wait": "30s",
           "webhook-retry-min-wait": "1s"
@@ -138,48 +128,32 @@ Feature: /debug
         "version": "{version}",
         "timezone": "America/New_York",
         "architecture": "ignore",
-        "modules": [
-          "api",
-          "chromium",
-          "exiftool",
-          "libreoffice",
-          "libreoffice-api",
-          "libreoffice-pdfengine",
-          "logging",
-          "pdfcpu",
-          "pdfengines",
-          "pdftk",
-          "prometheus",
-          "qpdf",
-          "webhook"
-        ],
+        "modules": ["api", "chromium", "libreoffice", "libreoffice-api", "pdf", "webhook"],
         "modules_additional_data": {
           "chromium": {
             "version": "ignore"
           },
-          "exiftool": {
-            "version": "ignore"
-          },
           "libreoffice-api": {
-            "version": "ignore"
+            "version": "ignore",
+            "lok_version": "ignore"
           },
-          "pdfcpu": {
-            "version": "ignore"
-          },
-          "pdftk": {
-            "version": "ignore"
-          },
-          "qpdf": {
-            "version": "ignore"
+          "pdf": {
+            "litho_version": "ignore"
           }
         },
         "flags": {
           "api-bind-ip": "",
           "api-body-limit": "",
+          "api-correlation-id-header": "Gotenberg-Trace",
           "api-disable-download-from": "false",
-          "api-disable-health-check-logging": "false",
-          "api-download-from-allow-list": "",
-          "api-download-from-deny-list": "",
+          "api-disable-debug-route-telemetry": "true",
+          "api-disable-health-check-route-telemetry": "true",
+          "api-disable-root-route-telemetry": "true",
+          "api-disable-version-route-telemetry": "true",
+          "api-download-from-allow-list": "[.+]",
+          "api-download-from-deny-list": "[]",
+          "api-download-from-deny-private-ips": "false",
+          "api-download-from-deny-public-ips": "false",
           "api-download-from-max-retry": "4",
           "api-enable-basic-auth": "false",
           "api-enable-debug-route": "true",
@@ -190,54 +164,60 @@ Feature: /debug
           "api-timeout": "30s",
           "api-tls-cert-file": "",
           "api-tls-key-file": "",
-          "api-trace-header": "Gotenberg-Trace",
           "chromium-allow-file-access-from-files": "false",
           "chromium-allow-insecure-localhost": "false",
-          "chromium-allow-list": "",
+          "chromium-allow-list": "[.+]",
           "chromium-auto-start": "false",
           "chromium-clear-cache": "false",
           "chromium-clear-cookies": "false",
-          "chromium-deny-list": "^file:(?!//\\/tmp/).*",
+          "chromium-clear-storage": "false",
+          "chromium-deny-list": "[^file:(?!//\\/tmp/).*]",
+          "chromium-deny-private-ips": "false",
+          "chromium-deny-public-ips": "false",
           "chromium-disable-javascript": "false",
           "chromium-disable-routes": "false",
           "chromium-disable-web-security": "false",
           "chromium-host-resolver-rules": "",
           "chromium-ignore-certificate-errors": "false",
-          "chromium-incognito": "false",
+          "chromium-idle-shutdown-timeout": "0s",
           "chromium-max-queue-size": "0",
           "chromium-max-concurrency": "6",
+          "chromium-max-memory": "",
           "chromium-proxy-server": "",
           "chromium-restart-after": "100",
+          "chromium-shared-browser-context": "false",
           "chromium-start-timeout": "20s",
           "gotenberg-build-debug-data": "true",
           "gotenberg-graceful-shutdown-duration": "30s",
           "libreoffice-auto-start": "false",
           "libreoffice-disable-routes": "false",
+          "libreoffice-idle-shutdown-timeout": "0s",
+          "libreoffice-max-memory": "",
           "libreoffice-max-queue-size": "0",
           "libreoffice-restart-after": "10",
           "libreoffice-start-timeout": "20s",
           "log-fields-prefix": "",
-          "log-format": "auto",
           "log-level": "info",
-          "pdfengines-convert-engines": "[libreoffice-pdfengine]",
-          "pdfengines-disable-routes": "false",
-          "pdfengines-engines": "[]",
-          "pdfengines-flatten-engines": "[qpdf]",
-          "pdfengines-merge-engines": "[qpdf,pdfcpu,pdftk]",
-          "pdfengines-read-metadata-engines": "[exiftool]",
-          "pdfengines-split-engines": "[pdfcpu,qpdf,pdftk]",
-          "pdfengines-write-metadata-engines": "[exiftool]",
-          "prometheus-collect-interval": "1s",
-          "prometheus-disable-collect": "false",
-          "prometheus-disable-route-logging": "false",
-          "prometheus-namespace": "gotenberg",
-          "prometheus-metrics-path": "/prometheus/metrics",
-          "webhook-allow-list": "",
+          "log-std-enable-gcp-fields": "false",
+          "log-std-format": "auto",
+          "pdf-allow-list": "[]",
+          "pdf-deny-list": "[]",
+          "pdf-deny-private-ips": "false",
+          "pdf-deny-public-ips": "false",
+          "pdf-disable-routes": "false",
+          "pdf-disable-stages": "false",
+          "pdf-enable-environment-proxy": "false",
+          "pdf-max-concurrency": "1",
+          "pdf-max-embedded-file-bytes": "",
+          "pdf-max-image-pixels": "0",
+          "pdf-max-render-pixels": "0",
+          "pdf-max-stream-bytes": "",
+          "webhook-allow-list": "[.+]",
           "webhook-client-timeout": "30s",
-          "webhook-deny-list": "",
+          "webhook-deny-list": "[]",
+          "webhook-deny-private-ips": "false",
+          "webhook-deny-public-ips": "false",
           "webhook-disable": "false",
-          "webhook-error-allow-list": "",
-          "webhook-error-deny-list": "",
           "webhook-max-retry": "4",
           "webhook-retry-max-wait": "30s",
           "webhook-retry-min-wait": "1s"
@@ -266,13 +246,23 @@ Feature: /debug
 
   Scenario: GET /debug (Gotenberg Trace)
     Given I have a Gotenberg container with the following environment variable(s):
-      | API_ENABLE_DEBUG_ROUTE | true |
+      | API_ENABLE_DEBUG_ROUTE            | true  |
+      | API_DISABLE_DEBUG_ROUTE_TELEMETRY | false |
     When I make a "GET" request to Gotenberg at the "/debug" endpoint with the following header(s):
       | Gotenberg-Trace | debug |
     Then the response status code should be 200
     Then the response header "Gotenberg-Trace" should be "debug"
     Then the Gotenberg container should log the following entries:
-      | "trace":"debug" |
+      | "correlation_id":"debug" |
+
+  Scenario: GET /debug (Headers)
+    Given I have a Gotenberg container with the following environment variable(s):
+      | API_ENABLE_DEBUG_ROUTE | true |
+    When I make a "GET" request to Gotenberg at the "/debug" endpoint with the following header(s):
+      | Gotenberg-Trace | debug-headers |
+    Then the response status code should be 200
+    Then the response header "Gotenberg-Trace" should be "debug-headers"
+    Then the response header "Gotenberg-Version" should be "{version}"
 
   Scenario: GET /debug (Basic Auth)
     Given I have a Gotenberg container with the following environment variable(s):
