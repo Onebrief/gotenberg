@@ -4,12 +4,12 @@
 # Keep the Go version, binary version, base image and runtime pin in step with
 # Dockerfile.bc; ci.yml fails the build if they drift.
 
-ARG GOLANG_VERSION=1.27.4
+ARG GOLANG_VERSION=1.27.5
 # Version embedded in the binary built from our fork; independent of the runtime.
 ARG GOTENBERG_VERSION=9.12.0
 ARG BASE_IMAGE=nexus.int.onebrief.tools/cgr.dev/onebrief.com/gotenberg
 # Vendor runtime tag/digest for libraries and tools; we replace its Gotenberg binary.
-ARG BASE_IMAGE_VERSION=9.12.0@sha256:a94d9ca0bff4df332d325d35cdb350ca2cec215494f8a4f0a5c34ac17da437ea
+ARG BASE_IMAGE_VERSION=9.15.0@sha256:2ea2e7337a8bc05c784114f793fba0c69159234e171b78f581d59071e862ba38
 ARG SCRUB_IMAGE=nexus.int.onebrief.tools/cgr.dev/chainguard/wolfi-base:latest
 ARG RUNTIME_USER=gotenberg
 ARG RUNTIME_UID=1001
