@@ -4,7 +4,7 @@
 # Keep the Go version, binary version, base image and runtime pin in step with
 # Dockerfile.bc; ci.yml fails the build if they drift.
 
-ARG GOLANG_VERSION=1.27.4
+ARG GOLANG_VERSION=1.27.5
 # Version embedded in the binary built from our fork; independent of the runtime.
 ARG GOTENBERG_VERSION=9.12.0
 ARG BASE_IMAGE=nexus.int.onebrief.tools/cgr.dev/onebrief.com/gotenberg
